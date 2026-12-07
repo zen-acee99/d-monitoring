@@ -6,10 +6,3 @@ coverage/
 *.log
 .env*
 !.env.example
-local.db*
-*.p12
-*.pfx
-*.pem
-*.key
-*.cert
-*.crt
