@@ -35,7 +35,6 @@ import { getCurrentUser } from "@/services/authStore";
 import { UserRecord } from "@/data/userStore";
 import { PROVINCIAL_TABS, ProvincialTab } from "@/data/dtrStorage";
 import { dtrGeneratorApi, DtrGeneratorSignatureRecord, dtrUserSetupApi, DtrUserSetup } from "@/services/api";
-import { resolveStaticAssetUrl } from "@/services/r2Client";
 import { formatPnpkiDate } from "@/utils/dtrUtils";
 import {
   parseInclusivePassDates,
@@ -471,18 +470,11 @@ export function GatePassModule({ onMergeToCs48, onMergeAllToCs48 }: GatePassModu
     const profilePromise = dtrGeneratorApi.getRecords({ user_Id: String(user.id) })
       .then(async (records) => {
         const match = records.find(
-          (r) =>
-            r.hasP12 ||
-            r.p12 ||
-            r.p12R2Key ||
-            r.signatureUrl ||
-            r.signatureR2Key ||
-            r.image_digiSigned ||
-            r.hasImageDigiSigned
+          (r) => r.hasP12 || r.p12 || r.image_digiSigned || r.hasImageDigiSigned
         );
         if (match) {
           let fullRecord = match;
-          if (!fullRecord.signatureUrl && !fullRecord.image_digiSigned && (fullRecord.hasImageDigiSigned || fullRecord.hasP12)) {
+          if (!fullRecord.image_digiSigned && (fullRecord.hasImageDigiSigned || fullRecord.hasP12)) {
             const single = await dtrGeneratorApi.getRecord(match.id);
             if (single) fullRecord = single;
           }
@@ -520,7 +512,6 @@ export function GatePassModule({ onMergeToCs48, onMergeAllToCs48 }: GatePassModu
   const hasUserP12 = Boolean(
     userCs48Profile?.hasP12 ||
     userCs48Profile?.p12 ||
-    userCs48Profile?.p12R2Key ||
     userCs48Profile?.p12_filename
   );
 
@@ -536,7 +527,7 @@ export function GatePassModule({ onMergeToCs48, onMergeAllToCs48 }: GatePassModu
   // If user == userLogin: automatically use CS Form 48 signature image!
   // If user != userLogin: strictly null (signature left blank for physical/wet signing)
   const effectiveSignatureImage = isCurrentUser
-    ? userCs48Profile?.signatureUrl || userCs48Profile?.image_digiSigned || null
+    ? userCs48Profile?.image_digiSigned || null
     : null;
 
   // Handle PO selection change
@@ -1266,9 +1257,8 @@ export function GatePassModule({ onMergeToCs48, onMergeAllToCs48 }: GatePassModu
             <div className="flex items-center justify-center gap-4 pb-2">
               {/* DICT Official Circular Logo */}
               <img
-                src={resolveStaticAssetUrl("/dict-logo.png")}
+                src="/dict-logo.png"
                 alt="DICT Official Logo"
-                crossOrigin="anonymous"
                 className="h-16 w-16 object-contain shrink-0"
               />
 
@@ -1662,7 +1652,6 @@ export function GatePassModule({ onMergeToCs48, onMergeAllToCs48 }: GatePassModu
                         <img
                           src={effectiveSignatureImage}
                           alt="Personnel Signature"
-                          crossOrigin="anonymous"
                           className="h-8 max-w-[75px] object-contain mix-blend-multiply shrink-0"
                         />
                       )}
@@ -1675,7 +1664,6 @@ export function GatePassModule({ onMergeToCs48, onMergeAllToCs48 }: GatePassModu
                     <img
                       src={effectiveSignatureImage}
                       alt="Personnel Signature"
-                      crossOrigin="anonymous"
                       className="h-10 max-w-[120px] object-contain mix-blend-multiply"
                     />
                   ) : (

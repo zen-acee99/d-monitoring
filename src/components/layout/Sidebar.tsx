@@ -12,7 +12,6 @@ import { signOutGoogle } from "@/services/firebaseAuth";
 import { notifyLogout } from "@/services/presenceService";
 import { SystemModule } from "@/services/api";
 import { getDtrStorage, syncDtrStorageWithBackend } from "@/data/dtrStorage";
-import { resolveStaticAssetUrl } from "@/services/r2Client";
 
 interface NavItem {
   name: string;
@@ -169,7 +168,7 @@ export function Sidebar({ isOpen, setIsOpen }: any) {
       <div className="flex h-16 shrink-0 items-center px-5 border-b border-[#1A2235]/60 bg-[#0C101A]">
         <Link to="/" className="flex items-center gap-3 group">
           <img
-            src={resolveStaticAssetUrl("/dict-logo.png")}
+            src="/dict-logo.png"
             alt="DICT Logo"
             className="h-9 w-9 object-contain drop-shadow-[0_0_8px_rgba(59,130,246,0.35)] transition-transform group-hover:scale-105"
           />

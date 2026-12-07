@@ -119,26 +119,12 @@ export interface SignerIdentity {
  * The signer identity is derived purely from the P12 keystore and cannot be forged
  * or overridden by form fields, personnel records, or database names.
  */
-function p12InputToBuffer(p12Input: string | Buffer): Buffer {
-  if (Buffer.isBuffer(p12Input)) {
-    if (p12Input.length === 0) {
-      throw new Error("Empty .p12 certificate buffer.");
-    }
-    return p12Input;
-  }
-  const cleanBase64 = String(p12Input || "").replace(/^data:.*?;base64,/, "").trim();
-  if (!cleanBase64) {
-    throw new Error("Empty .p12 certificate data.");
-  }
-  return Buffer.from(cleanBase64, "base64");
-}
-
 export function getSignerIdentityFromP12(
-  p12Input: string | Buffer,
+  p12Base64: string,
   password?: string
 ): SignerIdentity {
-  const p12Buf = p12InputToBuffer(p12Input);
-  const p12Der = p12Buf.toString("binary");
+  const cleanBase64 = p12Base64.replace(/^data:.*?;base64,/, "").trim();
+  const p12Der = forge.util.decode64(cleanBase64);
   const p12Asn1 = forge.asn1.fromDer(p12Der);
   const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, password || "");
 
@@ -234,8 +220,8 @@ export function getSignerIdentityFromP12(
   };
 }
 
-export function parseP12Certificate(p12Input: string | Buffer, password?: string) {
-  return getSignerIdentityFromP12(p12Input, password);
+export function parseP12Certificate(p12Base64: string, password?: string) {
+  return getSignerIdentityFromP12(p12Base64, password);
 }
 
 /**
@@ -1278,19 +1264,6 @@ export async function appendSignatureIncremental(
 
   let nextFreeObj = maxObj + 1;
 
-  // Deduplicate signature bounding boxes up front (needed for both Sig dicts and Widget annots)
-  const seenRectKeys = new Set<string>();
-  const uniqueRects: { minX: number; minY: number; maxX: number; maxY: number; bboxW: number; bboxH: number }[] = [];
-  const rawList = (sigRects && sigRects.length > 0) ? sigRects : [[98, 218, 122, 26] as [number, number, number, number]];
-  for (const r of rawList) {
-    const box = normalizeSignatureBoundingBox(r);
-    const key = `${box.minX},${box.minY},${box.maxX},${box.maxY}`;
-    if (!seenRectKeys.has(key)) {
-      seenRectKeys.add(key);
-      uniqueRects.push(box);
-    }
-  }
-
   // 1. Signature Dictionary Objects (one for each rect)
   const sigDictObjNums: number[] = [];
   uniqueRects.forEach(() => {
@@ -1338,6 +1311,17 @@ export async function appendSignatureIncremental(
 
   // 4. Widget Annotations & Appearance Streams (deduplicated to prevent duplicate /Widget dicts)
   const newWidgetRefs: string[] = [];
+  const seenRectKeys = new Set<string>();
+  const uniqueRects: { minX: number; minY: number; maxX: number; maxY: number; bboxW: number; bboxH: number }[] = [];
+  const rawList = (sigRects && sigRects.length > 0) ? sigRects : [[98, 218, 122, 26] as [number, number, number, number]];
+  for (const r of rawList) {
+    const box = normalizeSignatureBoundingBox(r);
+    const key = `${box.minX},${box.minY},${box.maxX},${box.maxY}`;
+    if (!seenRectKeys.has(key)) {
+      seenRectKeys.add(key);
+      uniqueRects.push(box);
+    }
+  }
 
   let pdfDocForCheck: PDFDocument | null = null;
   try {
@@ -1616,7 +1600,7 @@ export async function appendSignatureIncremental(
  */
 export async function signPdfBuffer(
   pdfBuffer: Buffer,
-  p12Input: string | Buffer,
+  p12Base64: string,
   password?: string,
   options?: {
     reason?: string;
@@ -1634,7 +1618,7 @@ export async function signPdfBuffer(
   }
 ): Promise<{ signedBuffer: Buffer; signerName: string; certificateInfo: any; signerIdentity: SignerIdentity }> {
   // Extract signer identity strictly from certificate
-  const signerIdentity = getSignerIdentityFromP12(p12Input, password);
+  const signerIdentity = getSignerIdentityFromP12(p12Base64, password);
 
   // Securely log digital signer identity for auditing & verification (NEVER logs private key or password)
   console.log("\n[pnpki] ========================================================");
@@ -2002,7 +1986,8 @@ export async function signPdfBuffer(
 }
 
   // ── Step 2: Sign with @signpdf/signpdf + @signpdf/signer-p12 ────────────────
-  const p12DerBuffer = p12InputToBuffer(p12Input);
+  const cleanBase64 = p12Base64.replace(/^data:.*?;base64,/, "").trim();
+  const p12DerBuffer = Buffer.from(cleanBase64, "base64");
 
   const signer = new P12Signer(p12DerBuffer, { passphrase: password || "" });
   const signPdfInstance = new SignPdf();

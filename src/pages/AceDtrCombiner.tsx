@@ -41,7 +41,6 @@ import {
   RENE_JANE_CERT_METADATA,
 } from "@/utils/reneJaneAutoSign";
 import { dtrStorageApi, DatabaseCapacity } from "@/services/api";
-import { resolveStaticAssetUrl } from "@/services/r2Client";
 
 export interface UploadedFileItem {
   id: string;
@@ -81,7 +80,7 @@ export function AceDtrCombiner() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isAutoSigning, setIsAutoSigning] = useState(false);
   const [autoSignSuccess, setAutoSignSuccess] = useState<string | null>(null);
-  const [pdfRefreshKey, setPdfRefreshKey] = useState(0);
+  const [pdfTimestamp, setPdfTimestamp] = useState(Date.now());
   const [signedDtrBlobUrl, setSignedDtrBlobUrl] = useState<string | null>(null);
   const [signedArBlobUrl, setSignedArBlobUrl] = useState<string | null>(null);
 
@@ -199,26 +198,23 @@ export function AceDtrCombiner() {
     ? dtrPdfFilename
     : arPdfFilename;
 
-  const staticDtrUrl = resolveStaticAssetUrl(dtrPdfFilename);
-  const staticArUrl = resolveStaticAssetUrl(arPdfFilename);
-
   const currentPdfUrl = isUploadedDoc && activeUploadedFile
     ? activeUploadedFile.blobUrl || ""
     : selectedDoc === "DTR"
-    ? signedDtrBlobUrl || staticDtrUrl
-    : signedArBlobUrl || staticArUrl;
+    ? signedDtrBlobUrl || `/${dtrPdfFilename}?v=${pdfTimestamp}`
+    : signedArBlobUrl || `/${arPdfFilename}?v=${pdfTimestamp}`;
 
   const currentDownloadUrl = isUploadedDoc && activeUploadedFile
     ? activeUploadedFile.blobUrl || ""
     : selectedDoc === "DTR"
-    ? signedDtrBlobUrl || staticDtrUrl
-    : signedArBlobUrl || staticArUrl;
+    ? signedDtrBlobUrl || `/${dtrPdfFilename}`
+    : signedArBlobUrl || `/${arPdfFilename}`;
 
   const handleRefresh = () => {
     setIsRefreshing(true);
     fetchDbCapacity();
     setTimeout(() => {
-      setPdfRefreshKey((k) => k + 1);
+      setPdfTimestamp(Date.now());
       setIsRefreshing(false);
     }, 600);
   };
@@ -233,7 +229,7 @@ export function AceDtrCombiner() {
 
       // 1. Re-sign the active DTR (Civil Service Form No. 48)
       try {
-        const dtrResp = await fetch(resolveStaticAssetUrl(dtrPdfFilename));
+        const dtrResp = await fetch(`/${dtrPdfFilename}?v=${Date.now()}`);
         if (dtrResp.ok) {
           const dtrBytes = new Uint8Array(await dtrResp.arrayBuffer());
           const signedDtrRes = await autoSignPdfWithReneJane(dtrBytes, dtrPdfFilename);
@@ -251,7 +247,7 @@ export function AceDtrCombiner() {
 
       // 2. Re-sign the active AR (Accomplishment Report)
       try {
-        const arResp = await fetch(resolveStaticAssetUrl(arPdfFilename));
+        const arResp = await fetch(`/${arPdfFilename}?v=${Date.now()}`);
         if (arResp.ok) {
           const arBytes = new Uint8Array(await arResp.arrayBuffer());
           const signedArRes = await autoSignPdfWithReneJane(arBytes, arPdfFilename);
@@ -301,7 +297,7 @@ export function AceDtrCombiner() {
         setUploadedFiles(updatedList);
       }
 
-      setPdfRefreshKey((k) => k + 1);
+      setPdfTimestamp(Date.now());
       setAutoSignSuccess(
         `All documents (${signedCount} signed) successfully certified with Supervisor Rene Jane R. Buena's official PNPKI digital credentials! Both DTR (Civil Service Form 48 dual copy) and Accomplishment Report (AR) are certified and synchronized.`
       );
@@ -1030,7 +1026,6 @@ export function AceDtrCombiner() {
 
           <div className="w-full bg-[#0C101A] border border-[#1A2235] rounded-2xl overflow-hidden shadow-2xl min-h-[750px] flex flex-col">
             <iframe
-              key={`${selectedDoc}-${pdfRefreshKey}`}
               src={currentPdfUrl}
               title={`${selectedDoc} PDF Viewer`}
               className="w-full flex-1 min-h-[750px] border-0"

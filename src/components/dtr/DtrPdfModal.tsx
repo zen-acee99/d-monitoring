@@ -19,9 +19,8 @@ import {
 } from "lucide-react";
 import { DtrStorageItem, getCachedPdfDataUrl, setCachedPdfDataUrl } from "@/data/dtrStorage";
 import { exportDtrToExcel, formatTo12Hour } from "@/utils/dtrUtils";
-import { downloadDtrVectorPdf } from "@/utils/dtrVectorPdf";
-import { dtrStorageApi } from "@/services/api";
-import { fetchR2PdfBytes, resolveImageToDataUrl } from "@/services/r2Client";
+import { downloadDtrVectorPdf, matchNames } from "@/utils/dtrVectorPdf";
+import { dtrGeneratorApi, dtrStorageApi } from "@/services/api";
 import { DtrSignatureValidationModal } from "./DtrSignatureValidationModal";
 
 interface DtrPdfModalProps {
@@ -60,61 +59,11 @@ export function DtrPdfModal({ isOpen, onClose, record }: DtrPdfModalProps) {
   const [currentPdfUrl, setCurrentPdfUrl] = useState<string | undefined>(undefined);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [isLoadingPdf, setIsLoadingPdf] = useState(false);
-  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    let createdObjectUrl: string | null = null;
-
-    setPdfLoadError(null);
-    setCurrentPdfUrl(undefined);
-    setBlobUrl(null);
-
     if (!record) {
+      setCurrentPdfUrl(undefined);
       return;
-    }
-
-    const loadR2Pdf = async (url?: string | null, r2Key?: string | null) => {
-      const bytes = await fetchR2PdfBytes(url, r2Key);
-      if (cancelled) return;
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy.buffer], { type: "application/pdf" });
-      createdObjectUrl = URL.createObjectURL(blob);
-      setBlobUrl(createdObjectUrl);
-    };
-
-    const isArDoc = record.docType === "AR" || record.pdfFileName?.toUpperCase().startsWith("AR_");
-
-    if (record.pdfUrl || record.pdfR2Key) {
-      if (isArDoc || record.pdfUrl || record.pdfR2Key) {
-        setIsLoadingPdf(true);
-        (async () => {
-          try {
-            let targetUrl = record.pdfUrl;
-            const targetKey = record.pdfR2Key;
-            if (!targetUrl && targetKey) {
-              const fullRec = await dtrStorageApi.getRecord(record.id);
-              targetUrl = fullRec?.pdfUrl || undefined;
-            }
-            await loadR2Pdf(targetUrl, targetKey);
-          } catch (err: any) {
-            if (!cancelled) {
-              console.warn("Could not load R2 PDF:", err);
-              setPdfLoadError(
-                err?.message ||
-                  `Cloudflare R2 storage is unavailable to serve ${record.pdfR2Key || record.pdfFileName}.`
-              );
-            }
-          } finally {
-            if (!cancelled) setIsLoadingPdf(false);
-          }
-        })();
-      }
-      return () => {
-        cancelled = true;
-        if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
-      };
     }
 
     const cached = record.pdfDataUrl || getCachedPdfDataUrl(record.id);
@@ -123,39 +72,25 @@ export function DtrPdfModal({ isOpen, onClose, record }: DtrPdfModalProps) {
       return;
     }
 
-    if (isArDoc) {
+    if (record.docType === "AR" || record.pdfFileName?.toUpperCase().startsWith("AR_")) {
       setIsLoadingPdf(true);
-      dtrStorageApi
-        .getRecord(record.id)
-        .then(async (fullRec) => {
-          if (cancelled || !fullRec) return;
-          if (fullRec.pdfUrl || fullRec.pdfR2Key) {
-            await loadR2Pdf(fullRec.pdfUrl, fullRec.pdfR2Key);
-          } else if (fullRec.pdfDataUrl) {
-            setCurrentPdfUrl(fullRec.pdfDataUrl);
-            setCachedPdfDataUrl(record.id, fullRec.pdfDataUrl);
-          }
-        })
-        .catch((err: any) => {
-          if (!cancelled) {
-            console.warn("Could not fetch remote AR PDF:", err);
-            setPdfLoadError(err?.message || "Failed to load PDF from storage.");
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setIsLoadingPdf(false);
-        });
+      dtrStorageApi.getRecord(record.id).then((fullRec) => {
+        if (fullRec && fullRec.pdfDataUrl) {
+          setCurrentPdfUrl(fullRec.pdfDataUrl);
+          setCachedPdfDataUrl(record.id, fullRec.pdfDataUrl);
+        }
+      }).catch((err) => {
+        console.warn("Could not fetch remote AR PDF:", err);
+      }).finally(() => {
+        setIsLoadingPdf(false);
+      });
     }
-
-    return () => {
-      cancelled = true;
-      if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
-    };
   }, [record]);
 
-  // Convert raw base64 Data URL to Blob URL for fast native browser PDF embedding (legacy rows)
+  // Convert raw base64 Data URL to Blob URL for fast native browser PDF embedding
   useEffect(() => {
     if (!currentPdfUrl) {
+      setBlobUrl(null);
       return;
     }
 
@@ -240,43 +175,13 @@ export function DtrPdfModal({ isOpen, onClose, record }: DtrPdfModalProps) {
     printWindow.document.close();
   };
 
-  // Direct Download PDF trigger using R2 PDF directly when stored in R2, or vector PDF generator
+  // Direct Download PDF trigger using real vector PDF generator matching DTR Generator
   const handleDownloadPdf = async () => {
     if (!record) return;
     setIsDownloading(true);
 
     try {
-      const isArDoc = record.docType === "AR" || record.pdfFileName?.toUpperCase().startsWith("AR_");
-      if ((isArDoc || record.pdfR2Key) && (record.pdfUrl || record.pdfR2Key || blobUrl)) {
-        const bytes = await fetchR2PdfBytes(record.pdfUrl || blobUrl, record.pdfR2Key);
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        const dlBlob = new Blob([copy.buffer], { type: "application/pdf" });
-        const dlUrl = URL.createObjectURL(dlBlob);
-        const a = document.createElement("a");
-        a.href = dlUrl;
-        a.download = record.pdfFileName || `${record.docType || "DTR"}_${record.employeeName}_${record.year}.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
-        return;
-      }
-
       const isSupervisor = record.status === "Verified" || record.status === "Approved";
-      const empSigSrc =
-        record.employeeSignatureUrl ||
-        record.employeeSignatureImage ||
-        (record.status === "Submitted" ? (record.signatureUrl || record.signatureImage) : undefined);
-      const supSigSrc =
-        record.supervisorSignatureUrl ||
-        record.supervisorSignatureImage ||
-        (record.status !== "Submitted" ? (record.signatureUrl || record.signatureImage) : undefined);
-
-      const [resolvedEmpSig, resolvedSupSig] = await Promise.all([
-        resolveImageToDataUrl(empSigSrc).catch(() => empSigSrc),
-        resolveImageToDataUrl(supSigSrc).catch(() => supSigSrc),
-      ]);
 
       await downloadDtrVectorPdf(
         {
@@ -290,24 +195,24 @@ export function DtrPdfModal({ isOpen, onClose, record }: DtrPdfModalProps) {
           year: record.year,
           scope: record.scope,
           status: record.status,
-          employeeSignatureImage: resolvedEmpSig,
+          employeeSignatureImage: record.employeeSignatureImage || (record.status === "Submitted" ? record.signatureImage : undefined),
           employeeHasP12: record.employeeHasP12 ?? (record.status === "Submitted" ? record.hasP12 : undefined),
           employeeSignerName: record.employeeSignerName || record.employeeName,
-          supervisorSignatureImage: resolvedSupSig,
+          supervisorSignatureImage: record.supervisorSignatureImage || (record.status !== "Submitted" ? record.signatureImage : undefined),
           supervisorHasP12: record.supervisorHasP12 ?? (record.status !== "Submitted" ? record.hasP12 : undefined),
           signerName: record.signerName || record.supervisorName,
           fileName: record.pdfFileName,
           pdfFileName: record.pdfFileName,
         } as any,
         record.rows,
-        resolvedSupSig || resolvedEmpSig,
+        record.supervisorSignatureImage || record.employeeSignatureImage || record.signatureImage,
         true,
         {
           signerRole: isSupervisor ? ("supervisor" as const) : ("employee" as const),
         }
       );
     } catch (err) {
-      console.error("Error generating/downloading PDF:", err);
+      console.error("Error generating vector PDF:", err);
     } finally {
       setIsDownloading(false);
     }
@@ -509,13 +414,7 @@ export function DtrPdfModal({ isOpen, onClose, record }: DtrPdfModalProps) {
                   <div className="space-y-1">
                     <p className="text-base font-bold text-slate-700">{record.pdfFileName}</p>
                     <p className="text-xs text-slate-500 max-w-md">
-                      {pdfLoadError ? (
-                        <span className="text-red-600 font-medium">{pdfLoadError}</span>
-                      ) : (
-                        <>
-                          No embedded PDF byte stream was attached to this specific entry. Please delete and re-upload the AR PDF file using the <strong>Upload AR</strong> button.
-                        </>
-                      )}
+                      No embedded PDF byte stream was attached to this specific entry. Please delete and re-upload the AR PDF file using the <strong>Upload AR</strong> button.
                     </p>
                   </div>
                 </div>
@@ -741,66 +640,54 @@ function Form48Strip({
         </div>
 
         {/* Employee Signature Area (Retains employee p12 and digital signature) */}
-        {(() => {
-          const empSigSrc =
-            record.employeeSignatureUrl ||
-            record.employeeSignatureImage ||
-            (record.status === "Submitted" || (!record.supervisorSignatureUrl && !record.supervisorSignatureImage)
-              ? record.signatureUrl || record.signatureImage
-              : undefined);
-          const supSigSrc = record.supervisorSignatureUrl || record.supervisorSignatureImage;
-          return (
-            <>
-              <div className="pt-1 flex flex-col items-center">
-                {empSigSrc || record.employeeHasP12 || record.hasP12 ? (
-                  <div
-                    onClick={() => onShowValidationStatus?.("employee")}
-                    className="bg-blue-50/60 hover:bg-blue-100/70 border border-blue-300/80 rounded-lg px-2.5 py-1 flex items-center gap-2 cursor-pointer shadow-xs hover:border-blue-500 transition-all mb-1 min-h-[30px] select-none"
-                    title="Click to view employee PNPKI Digital Signature Validation Status"
-                  >
-                    {empSigSrc && (
-                      <img
-                        src={empSigSrc}
-                        alt="Employee Signature"
-                        crossOrigin="anonymous"
-                        className="h-6 max-w-[65px] object-contain mix-blend-multiply"
-                      />
-                    )}
-                    <div className="text-[7.5px] font-sans text-left leading-tight text-slate-900">
-                      <div className="font-bold text-[8.5px] text-black">Digitally signed</div>
-                      <div className="text-[8px] font-semibold text-slate-900">
-                        by {(record.employeeSignerName || record.employeeName || "PERSONNEL").trim()}
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="h-8 min-h-[32px] flex items-center justify-center mb-1 w-full" />
-                )}
-                <div className="border-b border-black text-center font-bold uppercase tracking-wider text-[11px] font-sans pb-0.5 w-full">
-                  {record.employeeName || "PERSONNEL"}
+        <div className="pt-1 flex flex-col items-center">
+          {record.employeeSignatureImage || (record.signatureImage && (record.status === "Submitted" || !record.supervisorSignatureImage)) || record.employeeHasP12 || record.hasP12 ? (
+            <div
+              onClick={() => onShowValidationStatus?.("employee")}
+              className="bg-blue-50/60 hover:bg-blue-100/70 border border-blue-300/80 rounded-lg px-2.5 py-1 flex items-center gap-2 cursor-pointer shadow-xs hover:border-blue-500 transition-all mb-1 min-h-[30px] select-none"
+              title="Click to view employee PNPKI Digital Signature Validation Status"
+            >
+              {(record.employeeSignatureImage || (record.status === "Submitted" ? record.signatureImage : undefined)) && (
+                <img
+                  src={record.employeeSignatureImage || record.signatureImage}
+                  alt="Employee Signature"
+                  className="h-6 max-w-[65px] object-contain mix-blend-multiply"
+                />
+              )}
+              <div className="text-[7.5px] font-sans text-left leading-tight text-slate-900">
+                <div className="font-bold text-[8.5px] text-black">Digitally signed</div>
+                <div className="text-[8px] font-semibold text-slate-900">
+                  by {(record.employeeSignerName || record.employeeName || "PERSONNEL").trim()}
                 </div>
               </div>
+            </div>
+          ) : (
+            <div className="h-8 min-h-[32px] flex items-center justify-center mb-1 w-full" />
+          )}
+          <div className="border-b border-black text-center font-bold uppercase tracking-wider text-[11px] font-sans pb-0.5 w-full">
+            {record.employeeName || "PERSONNEL"}
+          </div>
+        </div>
 
-              <p className="italic text-left pt-1.5 leading-tight text-[11px]">
-                VERIFIED as to the prescribed office hours:
-              </p>
+        <p className="italic text-left pt-1.5 leading-tight text-[11px]">
+          VERIFIED as to the prescribed office hours:
+        </p>
 
-              {/* Supervisor Signature Area (Only populated when verified/signed by PO or Super Admin) */}
-              <div className="pt-1 flex flex-col items-center">
-                {(record.status === "Verified" || record.status === "Approved") && (supSigSrc || record.supervisorHasP12 || record.signerName) ? (
-                  <div
-                    onClick={() => onShowValidationStatus?.("supervisor")}
-                    className="bg-blue-50/60 hover:bg-blue-100/70 border border-blue-300/80 rounded-lg px-2.5 py-1 flex items-center gap-2 cursor-pointer shadow-xs hover:border-blue-500 transition-all mb-1 min-h-[30px] select-none"
-                    title="Click to view supervisor PNPKI Digital Signature Validation Status"
-                  >
-                    {supSigSrc && (
-                      <img
-                        src={supSigSrc}
-                        alt="Supervisor Signature"
-                        crossOrigin="anonymous"
-                        className="h-6 max-w-[65px] object-contain mix-blend-multiply"
-                      />
-                    )}
+        {/* Supervisor Signature Area (Only populated when verified/signed by PO or Super Admin) */}
+        <div className="pt-1 flex flex-col items-center">
+          {(record.status === "Verified" || record.status === "Approved") && (record.supervisorSignatureImage || record.supervisorHasP12 || record.signerName) ? (
+            <div
+              onClick={() => onShowValidationStatus?.("supervisor")}
+              className="bg-blue-50/60 hover:bg-blue-100/70 border border-blue-300/80 rounded-lg px-2.5 py-1 flex items-center gap-2 cursor-pointer shadow-xs hover:border-blue-500 transition-all mb-1 min-h-[30px] select-none"
+              title="Click to view supervisor PNPKI Digital Signature Validation Status"
+            >
+              {record.supervisorSignatureImage && (
+                <img
+                  src={record.supervisorSignatureImage}
+                  alt="Supervisor Signature"
+                  className="h-6 max-w-[65px] object-contain mix-blend-multiply"
+                />
+              )}
               <div className="text-[7.5px] font-sans text-left leading-tight text-slate-900">
                 <div className="font-bold text-[8.5px] text-black">Digitally signed</div>
                 <div className="text-[8px] font-semibold text-slate-900">
@@ -811,16 +698,13 @@ function Form48Strip({
           ) : (
             <div className="h-8 min-h-[32px] flex items-center justify-center mb-1 w-full" />
           )}
-                <div className="border-b border-black text-center font-bold uppercase tracking-wider text-[10.5px] font-sans pb-0.5 w-full">
-                  {record.supervisorName || "NORLY A. TABO"}
-                </div>
-                <div className="text-[8.5px] italic text-center font-serif text-black pt-0.5">
-                  {record.supervisorTitle || "OIC Chief - Technical Operations Division"}
-                </div>
-              </div>
-            </>
-          );
-        })()}
+          <div className="border-b border-black text-center font-bold uppercase tracking-wider text-[10.5px] font-sans pb-0.5 w-full">
+            {record.supervisorName || "NORLY A. TABO"}
+          </div>
+          <div className="text-[8.5px] italic text-center font-serif text-black pt-0.5">
+            {record.supervisorTitle || "OIC Chief - Technical Operations Division"}
+          </div>
+        </div>
       </div>
 
     </div>

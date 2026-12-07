@@ -68,7 +68,6 @@ import {
 } from "@/services/pnpkiCertificateService";
 import { createFullAccessMatrix, createEmptyAccessMatrix, syncCurrentUserIfUpdated, getCurrentUser, hasModuleAccess, AUTH_EVENT, setCachedSystemModules } from "@/services/authStore";
 import { getTheme, toggleTheme, THEME_EVENT, AppTheme } from "@/services/themeStore";
-import { getR2StorageStatus, R2StorageClientError, uploadFileToR2 } from "@/services/r2Client";
 
 // Interactive switch component for project permissions
 const ToggleSwitch: React.FC<{
@@ -158,12 +157,7 @@ export function SystemSettings({
 
   // PNPKI .p12 & Digital Signature State
   const [signatureImage, setSignatureImage] = useState<string | null>(null);
-  const [signatureR2Key, setSignatureR2Key] = useState<string | null>(null);
-  const [pendingSignatureFile, setPendingSignatureFile] = useState<File | null>(null);
-  const [signatureCleared, setSignatureCleared] = useState(false);
   const [p12File, setP12File] = useState<{ name: string; size: number; base64: string } | null>(null);
-  const [p12R2Key, setP12R2Key] = useState<string | null>(null);
-  const [pendingP12File, setPendingP12File] = useState<File | null>(null);
   const [p12Password, setP12Password] = useState("");
   const [showP12Password, setShowP12Password] = useState(false);
   const [savePasswordToDb, setSavePasswordToDb] = useState(true);
@@ -508,22 +502,16 @@ export function SystemSettings({
       if (userSigRecord) {
         setProfileRecordId(userSigRecord.id);
         let fullRecord = userSigRecord;
-        if (!fullRecord.p12 && !fullRecord.p12R2Key && (fullRecord.hasP12 || fullRecord.p12_filename)) {
+        if (!fullRecord.p12 && (fullRecord.hasP12 || fullRecord.p12_filename)) {
           const fetched = await dtrGeneratorApi.getRecord(userSigRecord.id);
           if (fetched) fullRecord = fetched;
         }
 
-        const resolvedSig = fullRecord.signatureUrl || fullRecord.image_digiSigned || null;
-        if (resolvedSig) {
-          setSignatureImage(resolvedSig);
+        if (fullRecord.image_digiSigned) {
+          setSignatureImage(fullRecord.image_digiSigned);
         }
-        setSignatureR2Key(fullRecord.signatureR2Key ?? null);
-        setP12R2Key(fullRecord.p12R2Key ?? null);
-        setPendingP12File(null);
-        setPendingSignatureFile(null);
-        setSignatureCleared(false);
 
-        if ((fullRecord.p12 || fullRecord.p12R2Key || fullRecord.hasP12) && fullRecord.p12_filename) {
+        if ((fullRecord.p12 || fullRecord.hasP12) && fullRecord.p12_filename) {
           const rawBase64 = fullRecord.p12 || "";
           setP12File({
             name: fullRecord.p12_filename,
@@ -570,8 +558,6 @@ export function SystemSettings({
       return;
     }
 
-    setPendingP12File(file);
-    setP12R2Key(null);
     const reader = new FileReader();
     reader.onload = (uploadEvent) => {
       const base64 = uploadEvent.target?.result as string;
@@ -637,26 +623,16 @@ export function SystemSettings({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const allowedMimes = ["image/png", "image/jpeg", "image/webp"];
-    if (!allowedMimes.includes(file.type)) {
-      showToast("Please select a PNG, JPG, or WEBP signature image file.", "error");
-      e.target.value = "";
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      showToast("Signature image exceeds 5 MB limit.", "error");
-      e.target.value = "";
+    if (!file.type.startsWith("image/")) {
+      showToast("Please select a PNG or JPG signature image file.", "error");
       return;
     }
 
-    setPendingSignatureFile(file);
-    setSignatureR2Key(null);
-    setSignatureCleared(false);
     const reader = new FileReader();
     reader.onload = (uploadEvent) => {
       const base64 = uploadEvent.target?.result as string;
       setSignatureImage(base64);
-      showToast("Digital signature image loaded! Click Save to persist to R2.", "success");
+      showToast("Digital signature image uploaded successfully!", "success");
     };
     reader.readAsDataURL(file);
   };
@@ -666,8 +642,6 @@ export function SystemSettings({
       return;
     }
     setP12File(null);
-    setP12R2Key(null);
-    setPendingP12File(null);
     setP12Password("");
     setIsP12Unlocked(false);
     setIsP12PasswordSaved(false);
@@ -681,11 +655,7 @@ export function SystemSettings({
           user_Id: String(currentUser.id),
           Name: profileName || currentUser.name || "PERSONNEL",
           clear_p12: true,
-          ...(signatureCleared
-            ? { clear_signature: true, signatureR2Key: null }
-            : signatureR2Key
-            ? { signatureR2Key }
-            : { image_digiSigned: signatureImage }),
+          image_digiSigned: signatureImage,
         });
         showToast("PNPKI .p12 certificate cleared from your profile.", "info");
       } catch (err) {
@@ -696,35 +666,20 @@ export function SystemSettings({
 
   const handleClearSignatureImage = async () => {
     setSignatureImage(null);
-    setSignatureR2Key(null);
-    setPendingSignatureFile(null);
-    setSignatureCleared(true);
     if (currentUser?.id) {
       try {
-        const res = await dtrGeneratorApi.saveSignatureProfile({
+        await dtrGeneratorApi.saveSignatureProfile({
           id: `dtr-sig-${currentUser.id}`,
           user_Id: String(currentUser.id),
           Name: profileName || currentUser.name || "PERSONNEL",
-          clear_signature: true,
-          signatureR2Key: null,
           image_digiSigned: null,
-          ...(p12R2Key
-            ? { p12R2Key }
-            : p12File?.base64
-            ? { p12: p12File.base64 }
-            : {}),
+          p12: p12File?.base64,
           p12_filename: p12File?.name,
           p12_filesize: p12File?.size,
         });
-        if (!res.success) {
-          showToast(`Failed to clear signature image: ${res.error || "Server error"}`, "error");
-          return;
-        }
-        setSignatureCleared(false);
         showToast("Signature image removed.", "info");
-      } catch (err: any) {
+      } catch (err) {
         console.warn("Failed to clear signature image:", err);
-        showToast(`Failed to clear signature image: ${err?.message || "Error"}`, "error");
       }
     }
   };
@@ -753,67 +708,16 @@ export function SystemSettings({
         otcPassword: otcPassword.trim(),
       });
 
-      // 2. Upload pending .p12 / signature files directly to R2 and save profile metadata
-      let nextP12R2Key = p12R2Key;
-      let nextSigR2Key = signatureCleared ? null : signatureR2Key;
-
-      const r2Status = await getR2StorageStatus();
-      const needsR2Upload = Boolean(pendingP12File || (pendingSignatureFile && !signatureCleared));
-      if (needsR2Upload && !r2Status.configured) {
-        throw new R2StorageClientError(
-          r2Status.missingVars.length > 0
-            ? `Cloudflare R2 storage is not configured (missing: ${r2Status.missingVars.join(", ")})`
-            : "Cloudflare R2 storage is not configured",
-          503,
-          r2Status.missingVars
-        );
-      }
-
-      if (pendingP12File) {
-        const putP12 = await uploadFileToR2(pendingP12File, {
-          folder: "p12",
-          filename: pendingP12File.name,
-          entityId: String(user.id),
-        });
-        nextP12R2Key = putP12.key;
-        setP12R2Key(putP12.key);
-        setPendingP12File(null);
-      }
-
-      if (pendingSignatureFile && !signatureCleared) {
-        const putSig = await uploadFileToR2(pendingSignatureFile, {
-          folder: "signatures",
-          filename: pendingSignatureFile.name,
-          entityId: String(user.id),
-        });
-        nextSigR2Key = putSig.key;
-        setSignatureR2Key(putSig.key);
-        setPendingSignatureFile(null);
-      }
-
+      // 2. Save PNPKI .p12 Keystore & Signature Profile
       const nameToSave = (p12SignerIdentity?.commonName || profileName || user.name || "PERSONNEL").trim();
-      const useR2 = Boolean(nextP12R2Key || nextSigR2Key || r2Status.configured);
       const sigPayload: any = {
         id: user.id ? `dtr-sig-${user.id}` : profileRecordId || undefined,
         user_Id: String(user.id),
         Name: nameToSave,
-        ...(useR2 ? { storageProvider: "r2" } : {}),
+        image_digiSigned: signatureImage,
       };
 
-      if (signatureCleared) {
-        sigPayload.clear_signature = true;
-        sigPayload.signatureR2Key = null;
-      } else if (nextSigR2Key) {
-        sigPayload.signatureR2Key = nextSigR2Key;
-      } else if (signatureImage && signatureImage.startsWith("data:")) {
-        sigPayload.image_digiSigned = signatureImage;
-      }
-
-      if (nextP12R2Key) {
-        sigPayload.p12R2Key = nextP12R2Key;
-        sigPayload.p12_filename = p12File?.name;
-        sigPayload.p12_filesize = p12File?.size;
-      } else if (p12File?.base64) {
+      if (p12File?.base64) {
         sigPayload.p12 = p12File.base64;
         sigPayload.p12_filename = p12File.name;
         sigPayload.p12_filesize = p12File.size;
@@ -844,23 +748,19 @@ export function SystemSettings({
       saveStoredUsers(updatedStored);
       setUsers(updatedStored);
 
-      if (sigRes.success && setupRes.success) {
-        setSignatureCleared(false);
+      if (sigRes.success || setupRes.success) {
         showToast(
           isAceUser
-            ? "✓ Personal Profile, PNPKI .p12 keystore & signature saved to R2 & Turso!"
-            : "✓ Personal Profile & signature saved to R2 & Turso!",
+            ? "✓ Personal Profile, PNPKI .p12 keystore & signature saved to Turso database!"
+            : "✓ Personal Profile & signature saved to Turso database!",
           "success"
         );
         if (savePasswordToDb && p12Password) {
           setIsP12PasswordSaved(true);
           setIsP12Unlocked(true);
         }
-        await loadPersonnelProfileAndP12();
-      } else if (!sigRes.success) {
-        showToast(`⚠️ Error saving signature profile: ${sigRes.error || "Failed to save"}`, "error");
       } else {
-        showToast(`⚠️ Notice: ${setupRes.error || "Saved with notices."}`, "info");
+        showToast(`⚠️ Notice: ${sigRes.error || setupRes.error || "Saved with notices."}`, "info");
       }
     } catch (err: any) {
       console.error("Save profile error:", err);
@@ -2909,7 +2809,6 @@ export function SystemSettings({
                             <img
                               src={signatureImage}
                               alt="Official Digital Signature"
-                              crossOrigin="anonymous"
                               className="max-h-20 max-w-full object-contain relative z-10"
                             />
                           </div>
@@ -2923,7 +2822,7 @@ export function SystemSettings({
                                 Replace
                                 <input
                                   type="file"
-                                  accept="image/png,image/jpeg,image/webp"
+                                  accept="image/png,image/jpeg"
                                   onChange={handleSignatureImageUpload}
                                   className="hidden"
                                 />
@@ -2949,7 +2848,7 @@ export function SystemSettings({
                           </span>
                           <input
                             type="file"
-                            accept="image/png,image/jpeg,image/webp"
+                            accept="image/png,image/jpeg"
                             onChange={handleSignatureImageUpload}
                             className="hidden"
                           />
@@ -2968,7 +2867,6 @@ export function SystemSettings({
                             <img
                               src={signatureImage}
                               alt="Signature"
-                              crossOrigin="anonymous"
                               className="h-10 w-24 object-contain shrink-0"
                             />
                           )}

@@ -73,17 +73,10 @@ import {
   DtrModuleCategory,
   ProvincialTab,
   PROVINCIAL_TABS,
-  saveDtrRecord,
+  addDtrRecord,
   getDtrStorage,
   syncDtrStorageWithBackend
 } from "@/data/dtrStorage";
-import {
-  getR2StorageStatus,
-  resolveImageToDataUrl,
-  R2StorageClientError,
-  uploadBlobToR2,
-  uploadFileToR2,
-} from "@/services/r2Client";
 import { DtrPdfModal } from "@/components/dtr/DtrPdfModal";
 import { DtrSignatureValidationModal } from "@/components/dtr/DtrSignatureValidationModal";
 import { subscribeToDtrRealtime } from "@/services/dtrRealtime";
@@ -280,17 +273,12 @@ export function DtrGenerator() {
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
   const [selectedUserId, setSelectedUserId] = useState<string>("");
   const [p12File, setP12File] = useState<{ name: string; size: number; base64: string } | null>(null);
-  const [p12R2Key, setP12R2Key] = useState<string | null>(null);
-  const [pendingP12File, setPendingP12File] = useState<File | null>(null);
   const [p12Password, setP12Password] = useState("");
   const [showP12Password, setShowP12Password] = useState(false);
   const [isP12Unlocked, setIsP12Unlocked] = useState(false);
   const [isP12PasswordSaved, setIsP12PasswordSaved] = useState<boolean>(false);
   const [savePasswordToDb, setSavePasswordToDb] = useState(false);
   const [signatureImage, setSignatureImage] = useState<string | null>(null);
-  const [signatureR2Key, setSignatureR2Key] = useState<string | null>(null);
-  const [pendingSignatureFile, setPendingSignatureFile] = useState<File | null>(null);
-  const [signatureCleared, setSignatureCleared] = useState(false);
   const [isSavingSig, setIsSavingSig] = useState(false);
 
   // Include Date and Time on PNPKI Digital Signature (radio button toggle)
@@ -509,20 +497,16 @@ export function DtrGenerator() {
 
       if (userProfile && !p12File && !signatureImage) {
         let activeProfile = userProfile;
-        if (!activeProfile.p12 && !activeProfile.p12R2Key && (activeProfile.hasP12 || activeProfile.p12_filename)) {
+        if (!activeProfile.p12 && (activeProfile.hasP12 || activeProfile.p12_filename)) {
           const fullRecord = await dtrGeneratorApi.getRecord(activeProfile.id);
           if (fullRecord) activeProfile = fullRecord;
         }
         setSelectedProfileId(activeProfile.id);
         setSelectedUserId(String(user.id));
-        const resolvedSig = activeProfile.signatureUrl || activeProfile.image_digiSigned || null;
-        if (resolvedSig) {
-          setSignatureImage(resolvedSig);
+        if (activeProfile.image_digiSigned) {
+          setSignatureImage(activeProfile.image_digiSigned);
         }
-        setSignatureR2Key(activeProfile.signatureR2Key ?? null);
-        setP12R2Key(activeProfile.p12R2Key ?? null);
-        setSignatureCleared(false);
-        if ((activeProfile.p12 || activeProfile.p12R2Key || activeProfile.hasP12) && activeProfile.p12_filename) {
+        if ((activeProfile.p12 || activeProfile.hasP12) && activeProfile.p12_filename) {
           setP12File({
             name: activeProfile.p12_filename,
             size: activeProfile.p12_filesize || 0,
@@ -745,8 +729,6 @@ export function DtrGenerator() {
   const handleP12Upload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setPendingP12File(file);
-    setP12R2Key(null);
     const reader = new FileReader();
     reader.onload = () => {
       const base64 = reader.result as string;
@@ -769,34 +751,20 @@ export function DtrGenerator() {
     reader.readAsDataURL(file);
   };
 
-  // Handle digital signature image upload (PNG / JPEG / WEBP only; SVG rejected by R2 signatures folder)
+  // Handle digital signature image upload
   const handleSignatureImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const allowedMimes = ["image/png", "image/jpeg", "image/webp"];
-    if (!allowedMimes.includes(file.type)) {
-      showNotification("⚠️ Unsupported signature format. Please upload a PNG, JPG, or WEBP image.");
-      e.target.value = "";
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      showNotification("⚠️ Signature image exceeds 5 MB limit.");
-      e.target.value = "";
-      return;
-    }
-    setPendingSignatureFile(file);
-    setSignatureR2Key(null);
-    setSignatureCleared(false);
     const reader = new FileReader();
     reader.onload = () => {
       const base64 = reader.result as string;
       setSignatureImage(base64);
-      showNotification("Digital signature image loaded! Click Save Profile to persist to R2.");
+      showNotification("Digital signature image loaded! Ready to stamp on CS Form 48.");
     };
     reader.readAsDataURL(file);
   };
 
-  // Save digital signature profile to Turso database (dtr_generator table) + Cloudflare R2
+  // Save digital signature profile to Turso database (dtr_generator table)
   const handleSaveSignatureProfile = async () => {
     const user = getCurrentUser();
     // Prioritize the actual verified signer name from the P12 certificate!
@@ -805,13 +773,13 @@ export function DtrGenerator() {
       showNotification("Please enter or select Employee Full Name first.");
       return;
     }
-    if (!p12File && !p12R2Key && !signatureImage && !signatureR2Key && !signatureCleared) {
+    if (!p12File && !signatureImage) {
       showNotification("Please upload a .p12 certificate file or a digital signature image first.");
       return;
     }
 
     // If .p12 is attached and no password has been entered yet (and not already saved in DB), require password before saving!
-    if ((p12File || p12R2Key) && !p12Password.trim() && !isP12PasswordSaved) {
+    if (p12File && !p12Password.trim() && !isP12PasswordSaved) {
       setPasswordModalReason("save");
       setModalPasswordInput("");
       setModalPasswordError("");
@@ -826,84 +794,31 @@ export function DtrGenerator() {
     const user = getCurrentUser();
     // Prioritize the verified certificate Common Name (CN) from P12!
     const nameToSave = (p12SignerIdentity?.commonName || config.employeeName || user?.name || "PERSONNEL").trim();
-    const targetId = user?.id ? `dtr-sig-${user.id}` : selectedProfileId || undefined;
-    const targetUserId = user?.id ? String(user.id) : selectedUserId || undefined;
     setIsSavingSig(true);
-    try {
-      const effectivePwd = pwdToSave || p12Password;
-      let nextP12R2Key = p12R2Key;
-      let nextSigR2Key = signatureCleared ? null : signatureR2Key;
+    const effectivePwd = pwdToSave || p12Password;
+    const res = await dtrGeneratorApi.saveSignatureProfile({
+      id: user?.id ? `dtr-sig-${user.id}` : selectedProfileId || undefined,
+      user_Id: user?.id ? String(user.id) : selectedUserId || undefined,
+      Name: nameToSave,
+      p12: p12File?.base64 || undefined,
+      p12_filename: p12File?.name,
+      p12_filesize: p12File?.size,
+      p12_password: (savePasswordToDb || pwdToSave) && effectivePwd ? effectivePwd : undefined,
+      image_digiSigned: signatureImage,
+    });
+    setIsSavingSig(false);
 
-      const r2Status = await getR2StorageStatus();
-      const needsR2Upload = Boolean(pendingP12File || pendingSignatureFile);
-      if (needsR2Upload && !r2Status.configured) {
-        throw new R2StorageClientError(
-          r2Status.missingVars.length > 0
-            ? `Cloudflare R2 storage is not configured (missing: ${r2Status.missingVars.join(", ")})`
-            : "Cloudflare R2 storage is not configured",
-          503,
-          r2Status.missingVars
-        );
+    if (res.success) {
+      showNotification(`✅ Digital signature profile for "${nameToSave}" saved and linked to your account!`);
+      if (effectivePwd || savePasswordToDb) {
+        setIsP12Unlocked(true);
+        setIsP12PasswordSaved(true);
+        setP12Password("");
       }
-
-      if (pendingP12File) {
-        const putP12 = await uploadFileToR2(pendingP12File, {
-          folder: "p12",
-          filename: pendingP12File.name,
-          entityId: targetUserId || targetId,
-        });
-        nextP12R2Key = putP12.key;
-        setP12R2Key(putP12.key);
-        setPendingP12File(null);
-      }
-
-      if (pendingSignatureFile && !signatureCleared) {
-        const putSig = await uploadFileToR2(pendingSignatureFile, {
-          folder: "signatures",
-          filename: pendingSignatureFile.name,
-          entityId: targetUserId || targetId,
-        });
-        nextSigR2Key = putSig.key;
-        setSignatureR2Key(putSig.key);
-        setPendingSignatureFile(null);
-      }
-
-      const useR2 = Boolean(nextP12R2Key || nextSigR2Key || r2Status.configured);
-      const res = await dtrGeneratorApi.saveSignatureProfile({
-        id: targetId,
-        user_Id: targetUserId,
-        Name: nameToSave,
-        ...(nextP12R2Key
-          ? { p12R2Key: nextP12R2Key }
-          : { p12: p12File?.base64 || undefined }),
-        p12_filename: p12File?.name,
-        p12_filesize: p12File?.size,
-        p12_password: (savePasswordToDb || pwdToSave) && effectivePwd ? effectivePwd : undefined,
-        ...(signatureCleared
-          ? { clear_signature: true, signatureR2Key: null }
-          : nextSigR2Key
-          ? { signatureR2Key: nextSigR2Key }
-          : { image_digiSigned: signatureImage }),
-        ...(useR2 ? { storageProvider: "r2" as const } : {}),
-      });
-
-      if (res.success) {
-        setSignatureCleared(false);
-        showNotification(`✅ Digital signature profile for "${nameToSave}" saved to R2 & linked to your account!`);
-        if (effectivePwd || savePasswordToDb) {
-          setIsP12Unlocked(true);
-          setIsP12PasswordSaved(true);
-          setP12Password("");
-        }
-        setShowPasswordModal(false);
-        await loadSignatureProfiles();
-      } else {
-        showNotification(`⚠️ Error saving signature profile: ${res.error}`);
-      }
-    } catch (err: any) {
-      showNotification(`⚠️ Error saving signature profile: ${err?.message || "Upload failed"}`);
-    } finally {
-      setIsSavingSig(false);
+      setShowPasswordModal(false);
+      await loadSignatureProfiles();
+    } else {
+      showNotification(`⚠️ Error saving signature profile: ${res.error}`);
     }
   };
 
@@ -1154,7 +1069,7 @@ export function DtrGenerator() {
   // Apply a saved signature profile from Turso
   const handleApplySavedProfile = async (initialProfile: DtrGeneratorSignatureRecord) => {
     let profile = initialProfile;
-    if (!profile.p12 && !profile.p12R2Key && (profile.hasP12 || profile.p12_filename)) {
+    if (!profile.p12 && (profile.hasP12 || profile.p12_filename)) {
       const fullRecord = await dtrGeneratorApi.getRecord(profile.id);
       if (fullRecord) profile = fullRecord;
     }
@@ -1167,16 +1082,10 @@ export function DtrGenerator() {
     } else {
       setSelectedUserId("");
     }
-    const resolvedSig = profile.signatureUrl || profile.image_digiSigned || null;
-    if (resolvedSig) {
-      setSignatureImage(resolvedSig);
+    if (profile.image_digiSigned) {
+      setSignatureImage(profile.image_digiSigned);
     }
-    setSignatureR2Key(profile.signatureR2Key ?? null);
-    setP12R2Key(profile.p12R2Key ?? null);
-    setPendingP12File(null);
-    setPendingSignatureFile(null);
-    setSignatureCleared(false);
-    if ((profile.p12 || profile.p12R2Key || profile.hasP12) && profile.p12_filename) {
+    if ((profile.p12 || profile.hasP12) && profile.p12_filename) {
       setP12File({
         name: profile.p12_filename,
         size: profile.p12_filesize || 0,
@@ -1219,8 +1128,6 @@ export function DtrGenerator() {
   const handleDeleteP12Certificate = async () => {
     const user = getCurrentUser();
     setP12File(null);
-    setP12R2Key(null);
-    setPendingP12File(null);
     setP12Password("");
     setIsP12Unlocked(false);
     setIsP12PasswordSaved(false);
@@ -1240,11 +1147,7 @@ export function DtrGenerator() {
           p12_filesize: 0,
           p12_password: null,
           clear_p12: true,
-          ...(signatureCleared
-            ? { clear_signature: true, signatureR2Key: null }
-            : signatureR2Key
-            ? { signatureR2Key }
-            : { image_digiSigned: signatureImage || null }),
+          image_digiSigned: signatureImage || null,
         });
         await loadSignatureProfiles();
       } catch (err) {
@@ -1769,154 +1672,6 @@ export function DtrGenerator() {
     };
   }, [config.month, config.year, activeSubModule]);
 
-  // Helper to generate/sign CS Form 48 PDF and upload directly to R2 without sending pdfDataUrl through Vercel API
-  const generateAndUploadDtrPdf = async (params: {
-    fileName: string;
-    recordId: string;
-    empHasP12: boolean;
-    matchedProfile?: DtrGeneratorSignatureRecord;
-    hasDbPassword: boolean;
-    empSignerName: string;
-    userAuditId?: string;
-  }): Promise<{
-    pdfR2Key: string;
-    pdfR2Url?: string | null;
-    pdfUrl?: string | null;
-    pdfFileSize: string;
-    signatureR2Key?: string | null;
-    resolvedSignatureDataUrl?: string;
-  }> => {
-    const r2Status = await getR2StorageStatus();
-    if (!r2Status.configured) {
-      throw new R2StorageClientError(
-        r2Status.missingVars.length > 0
-          ? `Cloudflare R2 storage is not configured (missing: ${r2Status.missingVars.join(", ")})`
-          : "Cloudflare R2 storage is not configured",
-        503,
-        r2Status.missingVars
-      );
-    }
-
-    const resolvedSigDataUrl = await resolveImageToDataUrl(signatureImage).catch(
-      () => (signatureImage?.startsWith("data:") ? signatureImage : undefined)
-    );
-
-    let activeSigR2Key = signatureCleared
-      ? null
-      : signatureR2Key || params.matchedProfile?.signatureR2Key || null;
-    if (!activeSigR2Key && pendingSignatureFile && !signatureCleared) {
-      const putSig = await uploadFileToR2(pendingSignatureFile, {
-        folder: "signatures",
-        filename: pendingSignatureFile.name,
-        entityId: params.userAuditId || params.recordId,
-      });
-      activeSigR2Key = putSig.key;
-      setSignatureR2Key(putSig.key);
-      setPendingSignatureFile(null);
-    }
-
-    let pdfBytes: Uint8Array | undefined;
-    let pdfR2Key: string | undefined;
-    let pdfR2Url: string | null | undefined;
-    let pdfUrl: string | null | undefined;
-    let sizeBytes: number | undefined;
-
-    if (
-      params.empHasP12 &&
-      (p12File?.base64 ||
-        p12R2Key ||
-        params.matchedProfile?.p12 ||
-        params.matchedProfile?.p12R2Key ||
-        isGovMailAuth ||
-        params.hasDbPassword ||
-        p12Password)
-    ) {
-      try {
-        const p12Options = {
-          profileId:
-            selectedProfileId ||
-            params.matchedProfile?.id ||
-            (currentUser?.id ? `dtr-sig-${currentUser.id}` : undefined),
-          user_Id:
-            selectedUserId ||
-            params.matchedProfile?.user_Id ||
-            (currentUser?.id ? String(currentUser.id) : undefined),
-          p12Base64: p12File?.base64 || (params.matchedProfile as any)?.p12,
-          p12Password: p12Password || undefined,
-          isGoogleAuth: isGovMailAuth || isGoogleAuth,
-          signerName: params.empSignerName,
-          signerRole: "employee" as const,
-          signatureR2Key: activeSigR2Key || undefined,
-          uploadToR2: true,
-          targetFolder: "dtr-pdfs" as const,
-          outputFilename: params.fileName,
-        };
-        const signedOut = await getSignedDtrVectorPdfBytes(
-          {
-            ...config,
-            status: "Submitted",
-            employeeSignatureImage: resolvedSigDataUrl,
-            employeeHasP12: true,
-            employeeSignerName: params.empSignerName,
-            supervisorSignatureImage: undefined,
-            supervisorHasP12: false,
-          },
-          rows,
-          resolvedSigDataUrl,
-          true,
-          p12Options
-        );
-        pdfBytes = signedOut.bytes;
-        pdfR2Key = signedOut.signedR2Key;
-        pdfUrl = signedOut.signedPdfUrl ?? null;
-        sizeBytes = signedOut.sizeBytes ?? signedOut.bytes.byteLength;
-      } catch (e) {
-        console.warn("Could not cryptographically sign DTR during R2 storage:", e);
-      }
-    }
-
-    if (!pdfR2Key) {
-      if (!pdfBytes) {
-        const { doc } = generateDtrVectorPdf(
-          {
-            ...config,
-            status: "Submitted",
-            employeeSignatureImage: resolvedSigDataUrl,
-            employeeHasP12: params.empHasP12,
-            employeeSignerName: params.empSignerName,
-            supervisorSignatureImage: undefined,
-            supervisorHasP12: false,
-          },
-          rows,
-          resolvedSigDataUrl,
-          params.empHasP12,
-          null,
-          params.empSignerName
-        );
-        pdfBytes = new Uint8Array(doc.output("arraybuffer"));
-      }
-      const putPdf = await uploadBlobToR2(pdfBytes, {
-        folder: "dtr-pdfs",
-        filename: params.fileName,
-        contentType: "application/pdf",
-        entityId: params.recordId,
-      });
-      pdfR2Key = putPdf.key;
-      pdfR2Url = putPdf.publicUrl;
-      sizeBytes = putPdf.sizeBytes;
-    }
-
-    const pdfFileSize = `${Math.max(1, Math.round((sizeBytes || 332800) / 1024))} KB`;
-    return {
-      pdfR2Key,
-      pdfR2Url,
-      pdfUrl,
-      pdfFileSize,
-      signatureR2Key: activeSigR2Key,
-      resolvedSignatureDataUrl: resolvedSigDataUrl,
-    };
-  };
-
   // Move current generated DTR to Provincial Office (PO) Archive
   const handleMoveToPo = async () => {
     const safeName = (config.employeeName || "PERSONNEL").trim().toUpperCase();
@@ -1940,6 +1695,8 @@ export function DtrGenerator() {
     const activeUser = getCurrentUser();
     const userAuditId = activeUser?.id || currentUser?.id || "";
 
+    // Generate vector PDF data URL for immediate viewing in modal viewer
+    let pdfDataUrl: string | undefined;
     const isCurrentUserTheEmployee = matchNames(currentUser?.name, config.employeeName);
     const matchedProfile = signatureProfiles.find(
       (p) =>
@@ -1948,100 +1705,130 @@ export function DtrGenerator() {
         (selectedUserId && p.user_Id === selectedUserId) ||
         (isCurrentUserTheEmployee && currentUser?.id && p.user_Id === String(currentUser.id))
     );
-    const empHasP12 = Boolean(
-      p12File?.base64 ||
-        p12R2Key ||
-        matchedProfile?.hasP12 ||
-        matchedProfile?.p12R2Key ||
-        (matchedProfile && (matchedProfile as any).p12)
-    );
+    const empHasP12 = Boolean(p12File?.base64 || matchedProfile?.hasP12 || (matchedProfile && (matchedProfile as any).p12));
     const hasDbPassword = Boolean(matchedProfile?.hasP12Password);
     const empSignerName = p12SignerIdentity?.commonName || config.employeeName;
-    const recordId = `DTR-${targetModule}-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
-    try {
-      const r2Upload = await generateAndUploadDtrPdf({
-        fileName,
-        recordId,
-        empHasP12,
-        matchedProfile,
-        hasDbPassword,
-        empSignerName,
-        userAuditId: userAuditId ? String(userAuditId) : undefined,
-      });
-
-      await saveDtrRecord({
-        id: recordId,
-        userId: userAuditId ? String(userAuditId) : undefined,
-        employeeName: safeName,
-        employeeId: `DICT-R5-${config.year}-${Math.floor(100 + Math.random() * 900)}`,
-        position: "Technical Specialist / Engineer",
-        employmentStatus: "Regular",
-        module: targetModule,
-        province: targetModule === "PROVINCIAL" ? targetProvinceTab : undefined,
-        sectionDivision: isTodSelected
-          ? "Technical Operations Division (TOD)"
-          : isHrmSelected
-          ? "Human Resource Management (HRM)"
-          : targetProvinceTab === "Regional Off"
-          ? "Regional Operations (RO)"
-          : `${targetProvinceTab} Provincial Office`,
-        periodText: config.periodText,
-        month: config.month,
-        year: config.year,
-        scope: config.scope,
-        regularHours: config.regularHours,
-        saturdayHours: config.saturdayHours,
-        supervisorName: config.supervisorName,
-        supervisorTitle: config.supervisorTitle,
-        totalDaysRendered: metrics.totalDaysRendered,
-        totalHoursRendered: metrics.totalHoursRendered,
-        undertimeHours: metrics.undertimeHours,
-        undertimeMinutes: metrics.undertimeMinutes,
-        lateMinutes: metrics.lateMinutes,
-        status: "Submitted",
-        pdfFileName: fileName,
-        pdfFileSize: r2Upload.pdfFileSize,
-        pdfR2Key: r2Upload.pdfR2Key,
-        pdfR2Url: r2Upload.pdfR2Url ?? null,
-        pdfUrl: r2Upload.pdfUrl ?? null,
-        storageProvider: "r2",
-        hasP12: empHasP12,
-        signatureR2Key: r2Upload.signatureR2Key ?? null,
-        employeeSignatureR2Key: r2Upload.signatureR2Key ?? null,
-        ...(!r2Upload.signatureR2Key && r2Upload.resolvedSignatureDataUrl
-          ? {
-              signatureImage: r2Upload.resolvedSignatureDataUrl,
-              employeeSignatureImage: r2Upload.resolvedSignatureDataUrl,
-            }
-          : {}),
-        employeeHasP12: empHasP12,
-        employeeSignerName: p12SignerIdentity?.commonName || config.employeeName,
-        supervisorSignatureImage: undefined,
-        supervisorHasP12: false,
-        signerName: undefined,
-        rows: rows,
-        remarks: isTodSelected
-          ? `Moved to TOD Archive by ${activeUser?.name || "User"}`
-          : isHrmSelected
-          ? `Moved to HRM Archive by ${activeUser?.name || "User"}`
-          : `Moved to ${targetProvinceTab} Provincial Archive by ${activeUser?.name || "User"}`
-      });
-
-      refreshCounts();
-      if (isTodSelected) {
-        setActiveSubModule("tod");
-        showNotification(`✓ Moved DTR for "${safeName}" to TOD Module! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
-      } else if (isHrmSelected) {
-        setActiveSubModule("hrm");
-        showNotification(`✓ Moved DTR for "${safeName}" to HRM Module! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
-      } else {
-        setActiveSubModule("provincial");
-        setActiveProvinceTab(targetProvinceTab);
-        showNotification(`✓ Moved DTR for "${safeName}" to ${targetProvinceTab} Provincial Module! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
+    if (empHasP12 && (p12File?.base64 || (matchedProfile && (matchedProfile as any).p12) || isGovMailAuth || hasDbPassword || p12Password)) {
+      try {
+        const p12Options = {
+          profileId: selectedProfileId || matchedProfile?.id || (currentUser?.id ? `dtr-sig-${currentUser.id}` : undefined),
+          user_Id: selectedUserId || matchedProfile?.user_Id || (currentUser?.id ? String(currentUser.id) : undefined),
+          p12Base64: p12File?.base64 || (matchedProfile as any)?.p12,
+          p12Password: p12Password || undefined,
+          isGoogleAuth: isGovMailAuth || isGoogleAuth,
+          signerName: empSignerName,
+          signerRole: "employee" as const,
+        };
+        const { bytes } = await getSignedDtrVectorPdfBytes(
+          {
+            ...config,
+            status: "Submitted",
+            employeeSignatureImage: signatureImage || undefined,
+            employeeHasP12: true,
+            employeeSignerName: empSignerName,
+            supervisorSignatureImage: undefined,
+            supervisorHasP12: false,
+          },
+          rows,
+          signatureImage,
+          true,
+          p12Options
+        );
+        let binary = "";
+        const len = bytes.byteLength;
+        for (let i = 0; i < len; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        pdfDataUrl = `data:application/pdf;base64,${btoa(binary)}`;
+      } catch (e) {
+        console.warn("Could not cryptographically sign DTR during move to PO:", e);
       }
-    } catch (err: any) {
-      showNotification(`⚠️ Failed to move DTR to archive: ${err?.message || "R2 storage error"}`);
+    }
+
+    if (!pdfDataUrl) {
+      try {
+        const { doc } = generateDtrVectorPdf(
+          {
+            ...config,
+            status: "Submitted",
+            employeeSignatureImage: signatureImage || undefined,
+            employeeHasP12: empHasP12,
+            employeeSignerName: empSignerName,
+            supervisorSignatureImage: undefined,
+            supervisorHasP12: false,
+          },
+          rows,
+          signatureImage,
+          empHasP12,
+          null,
+          empSignerName
+        );
+        pdfDataUrl = doc.output("datauristring");
+      } catch (e) {
+        console.warn("Could not generate PDF data URL for storage:", e);
+      }
+    }
+
+    addDtrRecord({
+      userId: userAuditId ? String(userAuditId) : undefined,
+      employeeName: safeName,
+      employeeId: `DICT-R5-${config.year}-${Math.floor(100 + Math.random() * 900)}`,
+      position: "Technical Specialist / Engineer",
+      employmentStatus: "Regular",
+      module: targetModule,
+      province: targetModule === "PROVINCIAL" ? targetProvinceTab : undefined,
+      sectionDivision: isTodSelected
+        ? "Technical Operations Division (TOD)"
+        : isHrmSelected
+        ? "Human Resource Management (HRM)"
+        : targetProvinceTab === "Regional Off"
+        ? "Regional Operations (RO)"
+        : `${targetProvinceTab} Provincial Office`,
+      periodText: config.periodText,
+      month: config.month,
+      year: config.year,
+      scope: config.scope,
+      regularHours: config.regularHours,
+      saturdayHours: config.saturdayHours,
+      supervisorName: config.supervisorName,
+      supervisorTitle: config.supervisorTitle,
+      totalDaysRendered: metrics.totalDaysRendered,
+      totalHoursRendered: metrics.totalHoursRendered,
+      undertimeHours: metrics.undertimeHours,
+      undertimeMinutes: metrics.undertimeMinutes,
+      lateMinutes: metrics.lateMinutes,
+      status: "Submitted",
+      pdfFileName: fileName,
+      pdfFileSize: "325 KB",
+      pdfDataUrl: pdfDataUrl,
+      hasP12: empHasP12,
+      signatureImage: signatureImage || undefined,
+      employeeSignatureImage: signatureImage || undefined,
+      employeeHasP12: empHasP12,
+      employeeSignerName: p12SignerIdentity?.commonName || config.employeeName,
+      supervisorSignatureImage: undefined,
+      supervisorHasP12: false,
+      signerName: undefined,
+      rows: rows,
+      remarks: isTodSelected
+        ? `Moved to TOD Archive by ${activeUser?.name || "User"}`
+        : isHrmSelected
+        ? `Moved to HRM Archive by ${activeUser?.name || "User"}`
+        : `Moved to ${targetProvinceTab} Provincial Archive by ${activeUser?.name || "User"}`
+    });
+
+    refreshCounts();
+    if (isTodSelected) {
+      setActiveSubModule("tod");
+      showNotification(`✓ Moved DTR for "${safeName}" to TOD Module! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
+    } else if (isHrmSelected) {
+      setActiveSubModule("hrm");
+      showNotification(`✓ Moved DTR for "${safeName}" to HRM Module! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
+    } else {
+      setActiveSubModule("provincial");
+      setActiveProvinceTab(targetProvinceTab);
+      showNotification(`✓ Moved DTR for "${safeName}" to ${targetProvinceTab} Provincial Module! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
     }
   };
 
@@ -2065,6 +1852,10 @@ export function DtrGenerator() {
       targetProvinceTab = selectedProv as ProvincialTab;
     }
 
+    const activeUser = getCurrentUser();
+    const userAuditId = activeUser?.id || currentUser?.id || "";
+
+    let pdfDataUrl: string | undefined;
     const isCurrentUserTheEmployee = matchNames(currentUser?.name, config.employeeName);
     const matchedProfile = signatureProfiles.find(
       (p) =>
@@ -2073,134 +1864,165 @@ export function DtrGenerator() {
         (selectedUserId && p.user_Id === selectedUserId) ||
         (isCurrentUserTheEmployee && currentUser?.id && p.user_Id === String(currentUser.id))
     );
-    const empHasP12 = Boolean(
-      p12File?.base64 ||
-        p12R2Key ||
-        matchedProfile?.hasP12 ||
-        matchedProfile?.p12R2Key ||
-        (matchedProfile && (matchedProfile as any).p12)
-    );
+    const empHasP12 = Boolean(p12File?.base64 || matchedProfile?.hasP12 || (matchedProfile && (matchedProfile as any).p12));
     const hasDbPassword = Boolean(matchedProfile?.hasP12Password);
     const empSignerName = p12SignerIdentity?.commonName || config.employeeName;
-    const resolvedUserId = resolveCurrentUserId(safeName);
-    const recordId = `DTR-${targetModule}-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
-    try {
-      const r2Upload = await generateAndUploadDtrPdf({
-        fileName,
-        recordId,
-        empHasP12,
-        matchedProfile,
-        hasDbPassword,
-        empSignerName,
-        userAuditId: resolvedUserId,
-      });
-
-      await saveDtrRecord({
-        id: recordId,
-        userId: resolvedUserId,
-        employeeName: safeName,
-        employeeId: `DICT-R5-${config.year}-${Math.floor(100 + Math.random() * 900)}`,
-        position: "Technical Specialist / Engineer",
-        employmentStatus: "Regular",
-        module: targetModule,
-        province: targetModule === "PROVINCIAL" ? targetProvinceTab : undefined,
-        sectionDivision: isTodSelected
-          ? "Technical Operations Division (TOD)"
-          : isHrmSelected
-          ? "Human Resource Management (HRM)"
-          : selectedProv === "Regional Office (RO)"
-          ? "Regional Operations (RO)"
-          : `${selectedProv} Provincial Office`,
-        periodText: config.periodText,
-        month: config.month,
-        year: config.year,
-        scope: config.scope,
-        regularHours: config.regularHours,
-        saturdayHours: config.saturdayHours,
-        supervisorName: config.supervisorName,
-        supervisorTitle: config.supervisorTitle,
-        totalDaysRendered: metrics.totalDaysRendered,
-        totalHoursRendered: metrics.totalHoursRendered,
-        undertimeHours: metrics.undertimeHours,
-        undertimeMinutes: metrics.undertimeMinutes,
-        lateMinutes: metrics.lateMinutes,
-        status: "Submitted",
-        pdfFileName: fileName,
-        pdfFileSize: r2Upload.pdfFileSize,
-        pdfR2Key: r2Upload.pdfR2Key,
-        pdfR2Url: r2Upload.pdfR2Url ?? null,
-        pdfUrl: r2Upload.pdfUrl ?? null,
-        storageProvider: "r2",
-        hasP12: empHasP12,
-        signatureR2Key: r2Upload.signatureR2Key ?? null,
-        employeeSignatureR2Key: r2Upload.signatureR2Key ?? null,
-        ...(!r2Upload.signatureR2Key && r2Upload.resolvedSignatureDataUrl
-          ? {
-              signatureImage: r2Upload.resolvedSignatureDataUrl,
-              employeeSignatureImage: r2Upload.resolvedSignatureDataUrl,
-            }
-          : {}),
-        employeeHasP12: empHasP12,
-        employeeSignerName: p12SignerIdentity?.commonName || config.employeeName,
-        supervisorSignatureImage: undefined,
-        supervisorHasP12: false,
-        signerName: undefined,
-        rows: rows,
-        remarks: `Generated via CS Form 48 Interactive Generator for ${selectedProv}`
-      });
-
-      // Also persist personnel setup and Open Time Clock credentials to Turso dtr_user_setup
-      if (resolvedUserId && (otcUsername.trim() || safeName)) {
-        if (otcUsername.trim()) {
-          openTimeClockApi.verifyAccount(otcUsername.trim(), otcPassword, safeName).then((verifyRes) => {
-            const isNetErr = Boolean(isOtcNetworkError(verifyRes));
-            if (verifyRes.success || isNetErr) {
-              dtrUserSetupApi.saveSetup({
-                userId: resolvedUserId,
-                employeeName: safeName,
-                province: config.province,
-                supervisorName: config.supervisorName,
-                supervisorTitle: config.supervisorTitle,
-                selectedOfficerOption,
-                regularHours: config.regularHours,
-                saturdayHours: config.saturdayHours,
-                periodText: config.periodText,
-                otcUsername: otcUsername.trim(),
-                otcPassword: otcPassword.trim() || undefined,
-              }).then(() => {
-                if (verifyRes.success) {
-                  setIsOtcHidden(true);
-                  localStorage.setItem("dict_otc_hidden", "true");
-                  setIsOtcConnected(true);
-                }
-              }).catch((e) => console.warn("Failed to sync setup on Save Record:", e));
-            } else {
-              setIsOtcHidden(false);
-              setIsOtcConnected(false);
-              showNotification("⚠️ Notice: DTR saved to archive, but Open Time Clock credentials could not be verified.");
-            }
-          }).catch((err) => console.warn("Could not verify OTC during save record:", err));
-        } else {
-          dtrUserSetupApi.saveSetup({
-            userId: resolvedUserId,
-            employeeName: safeName,
-            province: config.province,
-            supervisorName: config.supervisorName,
-            supervisorTitle: config.supervisorTitle,
-            selectedOfficerOption,
-            regularHours: config.regularHours,
-            saturdayHours: config.saturdayHours,
-            periodText: config.periodText,
-          }).catch((e) => console.warn("Failed to background sync user setup on Save Record:", e));
+    if (empHasP12 && (p12File?.base64 || (matchedProfile && (matchedProfile as any).p12) || isGovMailAuth || hasDbPassword || p12Password)) {
+      try {
+        const p12Options = {
+          profileId: selectedProfileId || matchedProfile?.id || (currentUser?.id ? `dtr-sig-${currentUser.id}` : undefined),
+          user_Id: selectedUserId || matchedProfile?.user_Id || (currentUser?.id ? String(currentUser.id) : undefined),
+          p12Base64: p12File?.base64 || (matchedProfile as any)?.p12,
+          p12Password: p12Password || undefined,
+          isGoogleAuth: isGovMailAuth || isGoogleAuth,
+          signerName: empSignerName,
+          signerRole: "employee" as const,
+        };
+        const { bytes } = await getSignedDtrVectorPdfBytes(
+          {
+            ...config,
+            status: "Submitted",
+            employeeSignatureImage: signatureImage || undefined,
+            employeeHasP12: true,
+            employeeSignerName: empSignerName,
+            supervisorSignatureImage: undefined,
+            supervisorHasP12: false,
+          },
+          rows,
+          signatureImage,
+          true,
+          p12Options
+        );
+        let binary = "";
+        const len = bytes.byteLength;
+        for (let i = 0; i < len; i++) {
+          binary += String.fromCharCode(bytes[i]);
         }
+        pdfDataUrl = `data:application/pdf;base64,${btoa(binary)}`;
+      } catch (e) {
+        console.warn("Could not cryptographically sign DTR during save:", e);
       }
-
-      refreshCounts();
-      showNotification(`DTR for ${safeName} saved to ${selectedProv} Archive & R2! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
-    } catch (err: any) {
-      showNotification(`⚠️ Failed to save DTR to archive: ${err?.message || "R2 storage error"}`);
     }
+
+    if (!pdfDataUrl) {
+      try {
+        const { doc } = generateDtrVectorPdf(
+          {
+            ...config,
+            status: "Submitted",
+            employeeSignatureImage: signatureImage || undefined,
+            employeeHasP12: empHasP12,
+            employeeSignerName: empSignerName,
+            supervisorSignatureImage: undefined,
+            supervisorHasP12: false,
+          },
+          rows,
+          signatureImage,
+          empHasP12,
+          null,
+          empSignerName
+        );
+        pdfDataUrl = doc.output("datauristring");
+      } catch (e) {
+        console.warn("Could not generate PDF data URL for storage:", e);
+      }
+    }
+
+    const resolvedUserId = resolveCurrentUserId(safeName);
+
+    addDtrRecord({
+      userId: resolvedUserId,
+      employeeName: safeName,
+      employeeId: `DICT-R5-${config.year}-${Math.floor(100 + Math.random() * 900)}`,
+      position: "Technical Specialist / Engineer",
+      employmentStatus: "Regular",
+      module: targetModule,
+      province: targetModule === "PROVINCIAL" ? targetProvinceTab : undefined,
+      sectionDivision: isTodSelected
+        ? "Technical Operations Division (TOD)"
+        : isHrmSelected
+        ? "Human Resource Management (HRM)"
+        : selectedProv === "Regional Office (RO)"
+        ? "Regional Operations (RO)"
+        : `${selectedProv} Provincial Office`,
+      periodText: config.periodText,
+      month: config.month,
+      year: config.year,
+      scope: config.scope,
+      regularHours: config.regularHours,
+      saturdayHours: config.saturdayHours,
+      supervisorName: config.supervisorName,
+      supervisorTitle: config.supervisorTitle,
+      totalDaysRendered: metrics.totalDaysRendered,
+      totalHoursRendered: metrics.totalHoursRendered,
+      undertimeHours: metrics.undertimeHours,
+      undertimeMinutes: metrics.undertimeMinutes,
+      lateMinutes: metrics.lateMinutes,
+      status: "Submitted",
+      pdfFileName: fileName,
+      pdfFileSize: "325 KB",
+      pdfDataUrl: pdfDataUrl,
+      hasP12: empHasP12,
+      signatureImage: signatureImage || undefined,
+      employeeSignatureImage: signatureImage || undefined,
+      employeeHasP12: empHasP12,
+      employeeSignerName: p12SignerIdentity?.commonName || config.employeeName,
+      supervisorSignatureImage: undefined,
+      supervisorHasP12: false,
+      signerName: undefined,
+      rows: rows,
+      remarks: `Generated via CS Form 48 Interactive Generator for ${selectedProv}`
+    });
+
+    // Also persist personnel setup and Open Time Clock credentials to Turso dtr_user_setup
+    if (resolvedUserId && (otcUsername.trim() || safeName)) {
+      if (otcUsername.trim()) {
+        openTimeClockApi.verifyAccount(otcUsername.trim(), otcPassword, safeName).then((verifyRes) => {
+          const isNetErr = Boolean(isOtcNetworkError(verifyRes));
+          if (verifyRes.success || isNetErr) {
+            dtrUserSetupApi.saveSetup({
+              userId: resolvedUserId,
+              employeeName: safeName,
+              province: config.province,
+              supervisorName: config.supervisorName,
+              supervisorTitle: config.supervisorTitle,
+              selectedOfficerOption,
+              regularHours: config.regularHours,
+              saturdayHours: config.saturdayHours,
+              periodText: config.periodText,
+              otcUsername: otcUsername.trim(),
+              otcPassword: otcPassword.trim() || undefined,
+            }).then(() => {
+              if (verifyRes.success) {
+                setIsOtcHidden(true);
+                localStorage.setItem("dict_otc_hidden", "true");
+                setIsOtcConnected(true);
+              }
+            }).catch((e) => console.warn("Failed to sync setup on Save Record:", e));
+          } else {
+            setIsOtcHidden(false);
+            setIsOtcConnected(false);
+            showNotification("⚠️ Notice: DTR saved to archive, but Open Time Clock credentials could not be verified.");
+          }
+        }).catch((err) => console.warn("Could not verify OTC during save record:", err));
+      } else {
+        dtrUserSetupApi.saveSetup({
+          userId: resolvedUserId,
+          employeeName: safeName,
+          province: config.province,
+          supervisorName: config.supervisorName,
+          supervisorTitle: config.supervisorTitle,
+          selectedOfficerOption,
+          regularHours: config.regularHours,
+          saturdayHours: config.saturdayHours,
+          periodText: config.periodText,
+        }).catch((e) => console.warn("Failed to background sync user setup on Save Record:", e));
+      }
+    }
+
+    refreshCounts();
+    showNotification(`DTR for ${safeName} saved to ${selectedProv} Archive & Turso! (Rendered: ${metrics.totalHoursRendered}h • Late: ${metrics.lateMinutes}m)`);
   };
 
   // Calculate totals strictly for the active 2-week quincena (same as in AR)
@@ -3109,7 +2931,7 @@ export function DtrGenerator() {
                 <div className="relative">
                   <input
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
                     onChange={handleSignatureImageUpload}
                     disabled={Boolean(signatureImage)}
                     className="hidden"
@@ -3136,17 +2958,11 @@ export function DtrGenerator() {
                     <img
                       src={signatureImage}
                       alt="Signature Preview"
-                      crossOrigin="anonymous"
                       className="h-9 max-w-[180px] object-contain mix-blend-multiply"
                     />
                     <button
                       type="button"
-                      onClick={() => {
-                        setSignatureImage(null);
-                        setSignatureR2Key(null);
-                        setPendingSignatureFile(null);
-                        setSignatureCleared(true);
-                      }}
+                      onClick={() => setSignatureImage(null)}
                       className="text-slate-600 hover:text-red-600 p-1 transition-colors cursor-pointer"
                       title="Clear Signature Image"
                     >

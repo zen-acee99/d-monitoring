@@ -9,13 +9,6 @@ interface ImportMetaEnv {
   readonly VITE_FIREBASE_APP_ID?: string;
   readonly VITE_FIREBASE_MEASUREMENT_ID?: string;
   readonly VITE_APP_URL?: string;
-  readonly VITE_R2_PUBLIC_URL?: string;
-  readonly VITE_API_BASE_URL?: string;
-  readonly VITE_SECONDARY_API_URL?: string;
-  readonly VITE_PEER_VERCEL_URL?: string;
-  readonly VITE_DTR_VERCEL_URL?: string;
-  readonly VITE_MONITORING_VERCEL_URL?: string;
-  readonly VITE_API_LOAD_BALANCE?: string;
 }
 
 interface ImportMeta {

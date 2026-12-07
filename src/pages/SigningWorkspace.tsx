@@ -47,14 +47,6 @@ import {
   DtrGeneratorSignatureRecord,
 } from "@/services/api";
 import {
-  fetchR2PdfBytes,
-  isDataUrl,
-  resolveImageToDataUrl,
-  resolveStaticAssetUrl,
-  uploadBlobToR2,
-  uploadFileToR2,
-} from "@/services/r2Client";
-import {
   matchNames,
   signUploadedPersonnelPdfBytes,
   scanPdfForSigners,
@@ -76,7 +68,6 @@ export interface UserSignerContext {
   userSigProfile: DtrGeneratorSignatureRecord | null;
   effectiveSignerName: string;
   signatureImage: string | null;
-  signatureR2Key?: string | null;
   signatureImageBytes: Uint8Array | null;
   signatureImageType: "png" | "jpg" | null;
   isProfileOwnerMatch: boolean;
@@ -119,13 +110,7 @@ export interface WorkspaceDocument {
   fileType: "pdf" | "docx" | "other";
   notes?: string;
   selected?: boolean;
-  pdfDataUrl?: string; // legacy base64 or blob URL
-  pdfR2Key?: string | null;
-  pdfR2Url?: string | null;
-  pdfUrl?: string | null;
-  signatureR2Key?: string | null;
-  signatureUrl?: string | null;
-  storageProvider?: "r2" | "turso";
+  pdfDataUrl?: string; // base64 or blob URL
   fileObj?: File;
   scannedInfo?: ScanPdfResult;
   isPendingSync?: boolean;
@@ -133,16 +118,6 @@ export interface WorkspaceDocument {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function resolveWorkspaceMimeType(file: File): string {
-  const lower = (file.name || "").toLowerCase();
-  if (lower.endsWith(".pdf")) return "application/pdf";
-  if (lower.endsWith(".docx")) {
-    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-  }
-  if (lower.endsWith(".doc")) return "application/msword";
-  return file.type || "application/pdf";
-}
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -270,8 +245,8 @@ export async function generateWorkspaceFallbackPdfBytes(doc: WorkspaceDocument):
   const pdfDoc = await PDFDocument.create();
   pdfDoc.registerFontkit(fontkit);
   const page = pdfDoc.addPage([612, 792]);
-  const fontBytes = await fetch(resolveStaticAssetUrl('/fonts/NotoSerif-Regular.ttf')).then(res => res.arrayBuffer());
-  const boldFontBytes = await fetch(resolveStaticAssetUrl('/fonts/Roboto-Bold.ttf')).then(res => res.arrayBuffer());
+  const fontBytes = await fetch('/fonts/NotoSerif-Regular.ttf').then(res => res.arrayBuffer());
+  const boldFontBytes = await fetch('/fonts/Roboto-Bold.ttf').then(res => res.arrayBuffer());
   const font = await pdfDoc.embedFont(fontBytes);
   const boldFont = await pdfDoc.embedFont(boldFontBytes);
   const { width, height } = page.getSize();
@@ -877,7 +852,6 @@ function DocumentPreviewModal({
   const [zoom, setZoom] = useState(100);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [isLoadingPdf, setIsLoadingPdf] = useState(false);
-  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"viewer" | "signatures">("viewer");
   const [selectedCounterPos, setSelectedCounterPos] = useState<CounterSignPosition>("above");
 
@@ -924,28 +898,17 @@ function DocumentPreviewModal({
     if (!file || !rawDoc) return;
     try {
       setIsLoadingPdf(true);
-      setPdfLoadError(null);
+      const dataUrl = await fileToDataUrl(file);
       const cleanFileName = rawDoc.fileName.replace(/\.docx?(\.pdf)?$/i, ".pdf");
-      const put = await uploadFileToR2(file, {
-        folder: "signing-workspace",
-        filename: cleanFileName,
-        contentType: "application/pdf",
-        entityId: rawDoc.id,
-      });
-
       rawDoc.fileName = cleanFileName;
-      rawDoc.fileSize = formatFileSize(file.size);
       rawDoc.fileType = "pdf";
-      rawDoc.pdfDataUrl = undefined;
-      rawDoc.pdfR2Key = put.key;
-      rawDoc.pdfR2Url = put.publicUrl;
-      rawDoc.storageProvider = "r2";
+      rawDoc.pdfDataUrl = dataUrl;
       rawDoc.fileObj = file;
       const objectUrl = URL.createObjectURL(file);
       setBlobUrl(objectUrl);
 
-      // Persist R2 key metadata to Turso Cloud without sending raw base64 PDF over Vercel
-      const saveRes = await signingWorkspaceApi.saveDocument({
+      // Persist to database so it is permanently attached to this document in Turso Cloud
+      await signingWorkspaceApi.saveDocument({
         id: rawDoc.id,
         fileName: cleanFileName,
         fileSize: formatFileSize(file.size),
@@ -956,31 +919,23 @@ function DocumentPreviewModal({
         requiredSigners: rawDoc.requiredSigners,
         signers: rawDoc.signers,
         scannedInfo: rawDoc.scannedInfo,
-        pdfR2Key: put.key,
-        pdfR2Url: put.publicUrl,
-        storageProvider: "r2",
+        pdfDataUrl: dataUrl,
         province: rawDoc.province,
         notes: rawDoc.notes,
       });
-
-      if (saveRes?.document?.pdfUrl) {
-        rawDoc.pdfUrl = saveRes.document.pdfUrl;
-      }
 
       if (onDocUpdated) {
         onDocUpdated({ ...rawDoc });
       }
       notifyCrossTabWorkspaceSync("UPLOAD");
-    } catch (err: any) {
+    } catch (err) {
       console.warn("Failed attaching PDF to document:", err);
-      setPdfLoadError(err?.message || "Failed to upload PDF to Cloudflare R2 storage.");
     } finally {
       setIsLoadingPdf(false);
     }
   };
 
   useEffect(() => {
-    setPdfLoadError(null);
     if (!rawDoc) {
       setBlobUrl(null);
       setIsLoadingPdf(false);
@@ -1008,24 +963,8 @@ function DocumentPreviewModal({
       }
     };
 
-    const isWordOnly =
-      rawDoc.fileType === "docx" ||
-      /\.docx?$/i.test(rawDoc.fileName || "");
-
-    // 1. Check local File object first if available (instant local preview)
-    if (rawDoc.fileObj && !isWordOnly) {
-      try {
-        const url = URL.createObjectURL(rawDoc.fileObj);
-        setBlobUrl(url);
-        setIsLoadingPdf(false);
-        return () => URL.revokeObjectURL(url);
-      } catch (e) {
-        console.warn("Failed creating object URL from fileObj:", e);
-      }
-    }
-
-    // 2. Check legacy inline pdfDataUrl (non-R2 rows)
-    if (rawDoc.pdfDataUrl && !rawDoc.pdfR2Key) {
+    // Always check for signed/updated PDF first so changes are immediately visible
+    if (rawDoc.pdfDataUrl) {
       let created: string | null = null;
       if (rawDoc.pdfDataUrl.startsWith("data:")) {
         created = safeCreateBlobUrl(rawDoc.pdfDataUrl);
@@ -1046,58 +985,39 @@ function DocumentPreviewModal({
       }
     }
 
-    // 3. Load from R2 (pdfUrl / pdfR2Key) or fetch on-demand from backend
+    if (rawDoc.fileObj) {
+      try {
+        const url = URL.createObjectURL(rawDoc.fileObj);
+        setBlobUrl(url);
+        setIsLoadingPdf(false);
+        return () => URL.revokeObjectURL(url);
+      } catch (e) {
+        console.warn("Failed creating object URL from fileObj:", e);
+      }
+    }
+
+    // If PDF binary data is not loaded yet in memory, fetch it on-demand from database
     let isCancelled = false;
     let createdUrl: string | null = null;
     setIsLoadingPdf(true);
 
     const loadPdfOnDemand = async () => {
       try {
-        let targetUrl = rawDoc.pdfUrl || undefined;
-        let targetKey = rawDoc.pdfR2Key || undefined;
         let pdfData: string | undefined;
+        try {
+          const docRes = await signingWorkspaceApi.getDocument(rawDoc.id);
+          if (docRes && (docRes.pdfDataUrl || docRes.pdf_data)) {
+            pdfData = docRes.pdfDataUrl || docRes.pdf_data;
+          }
+        } catch {}
 
-        if (!targetUrl && !targetKey) {
+        if (!pdfData) {
           try {
-            const docRes = await signingWorkspaceApi.getDocument(rawDoc.id);
-            if (docRes) {
-              targetUrl = docRes.pdfUrl || undefined;
-              targetKey = docRes.pdfR2Key || undefined;
-              if (!targetKey && (docRes.pdfDataUrl || docRes.pdf_data)) {
-                pdfData = docRes.pdfDataUrl || docRes.pdf_data;
-              }
+            const fullRec = await dtrStorageApi.getRecord(rawDoc.id);
+            if (fullRec && fullRec.pdfDataUrl) {
+              pdfData = fullRec.pdfDataUrl;
             }
           } catch {}
-
-          if (!targetUrl && !targetKey && !pdfData) {
-            try {
-              const fullRec = await dtrStorageApi.getRecord(rawDoc.id);
-              if (fullRec) {
-                targetUrl = fullRec.pdfUrl || undefined;
-                targetKey = fullRec.pdfR2Key || undefined;
-                if (!targetKey && fullRec.pdfDataUrl) {
-                  pdfData = fullRec.pdfDataUrl;
-                }
-              }
-            } catch {}
-          }
-        } else if (!targetUrl && targetKey) {
-          try {
-            const docRes = await signingWorkspaceApi.getDocument(rawDoc.id);
-            if (docRes?.pdfUrl) targetUrl = docRes.pdfUrl;
-          } catch {}
-        }
-
-        if ((targetUrl || targetKey) && !isWordOnly) {
-          const bytes = await fetchR2PdfBytes(targetUrl, targetKey);
-          if (!isCancelled) {
-            const copy = new Uint8Array(bytes.byteLength);
-            copy.set(bytes);
-            const blob = new Blob([copy.buffer], { type: "application/pdf" });
-            createdUrl = URL.createObjectURL(blob);
-            setBlobUrl(createdUrl);
-          }
-          return;
         }
 
         if (!isCancelled && pdfData) {
@@ -1107,14 +1027,8 @@ function DocumentPreviewModal({
             setBlobUrl(createdUrl);
           }
         }
-      } catch (e: any) {
-        console.warn("Failed to fetch PDF record for preview:", e);
-        if (!isCancelled && rawDoc.pdfR2Key) {
-          setPdfLoadError(
-            e?.message ||
-              `Cloudflare R2 storage is unavailable to serve ${rawDoc.pdfR2Key}.`
-          );
-        }
+      } catch (e) {
+        console.warn("Failed to fetch full PDF record for preview:", e);
       } finally {
         if (!isCancelled) {
           setIsLoadingPdf(false);
@@ -1737,16 +1651,12 @@ function DocumentPreviewModal({
                       <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
                       <div className="text-xs space-y-0.5">
                         <p className="font-bold text-amber-300">
-                          {pdfLoadError
-                            ? "Cloudflare R2 Storage Unavailable"
-                            : isWordDoc
+                          {isWordDoc
                             ? "Microsoft Word (.docx) Document — PDF Version Required for Viewing"
                             : "Original PDF File Missing in Cloud Storage"}
                         </p>
                         <p className="text-slate-300">
-                          {pdfLoadError
-                            ? pdfLoadError
-                            : isWordDoc
+                          {isWordDoc
                             ? "This document was uploaded as a Microsoft Word (.docx) file. Web browsers can only render PDF files inside the viewer. Below is the official transmittal summary. To view the original document pages, export the Word file as a PDF and attach it below."
                             : "The binary PDF for this record was not preserved in cloud storage. Below is the system transmittal summary. Attach the real PDF file below to view the actual document pages."}
                         </p>
@@ -2427,13 +2337,7 @@ function mapDtrRecordToWorkspaceDoc(record: any): WorkspaceDocument {
     counterSigners,
     fileType: resolvedFileName.endsWith(".docx") ? "docx" : "pdf",
     notes: record.notes || remarksData.notes || record.remarks || "",
-    pdfDataUrl: record.pdfR2Key ? undefined : record.pdfDataUrl || record.pdf_data,
-    pdfR2Key: record.pdfR2Key ?? null,
-    pdfR2Url: record.pdfR2Url ?? null,
-    pdfUrl: record.pdfUrl ?? null,
-    signatureR2Key: record.signatureR2Key ?? null,
-    signatureUrl: record.signatureUrl ?? null,
-    storageProvider: record.storageProvider || (record.pdfR2Key ? "r2" : "turso"),
+    pdfDataUrl: record.pdfDataUrl || record.pdf_data,
     scannedInfo: rawScannedInfo || undefined,
     province: record.province || remarksData.province || "",
   };
@@ -3305,7 +3209,6 @@ function P12KeystoreModal({
 
   // Upload state
   const [p12File, setP12File] = useState<{ name: string; size: number; base64: string } | null>(null);
-  const [pendingP12File, setPendingP12File] = useState<File | null>(null);
   const [p12Password, setP12Password] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
@@ -3318,7 +3221,7 @@ function P12KeystoreModal({
       dtrGeneratorApi
         .getRecords()
         .then((records) => {
-          const withP12 = (records || []).filter((r) => r.hasP12 || r.p12_filename || r.p12 || r.p12R2Key);
+          const withP12 = (records || []).filter((r) => r.hasP12 || r.p12_filename || r.p12);
           setAvailableProfiles(withP12);
           if (withP12.length > 0) {
             setSelectedProfileId((prev) => {
@@ -3353,7 +3256,6 @@ function P12KeystoreModal({
     if (!file) return;
     setVerifyError(null);
     setVerifiedIdentity(null);
-    setPendingP12File(file);
     const reader = new FileReader();
     reader.onload = () => {
       const b64 = (reader.result as string).replace(/^data:.*?;base64,/, "");
@@ -3394,12 +3296,10 @@ function P12KeystoreModal({
       userId: target.user_Id,
       signerName: target.Name,
       p12Base64: target.p12,
-      p12R2Key: target.p12R2Key || null,
       p12Password: target.p12_password,
       isUnlocked: true,
       hasP12: true,
-      signatureImage: target.signatureUrl || target.image_digiSigned || null,
-      signatureR2Key: target.signatureR2Key || null,
+      signatureImage: target.image_digiSigned,
     });
     showNotification(`✓ PNPKI Keystore activated: "${fixMojibake(target.Name)}"`);
     onClose();
@@ -3411,42 +3311,25 @@ function P12KeystoreModal({
     const profileId = currentUser?.id ? `dtr-sig-${currentUser.id}` : undefined;
     const userId = currentUser?.id ? String(currentUser.id) : undefined;
 
-    let uploadedP12R2Key: string | null = null;
     try {
-      if (pendingP12File) {
-        const put = await uploadFileToR2(pendingP12File, {
-          folder: "p12",
-          filename: p12File.name,
-          entityId: userId || profileId,
-        });
-        uploadedP12R2Key = put.key;
-      }
-
-      const saveRes = await dtrGeneratorApi.saveSignatureProfile({
+      await dtrGeneratorApi.saveSignatureProfile({
         id: profileId,
         user_Id: userId,
         Name: signerName,
-        ...(uploadedP12R2Key ? { p12R2Key: uploadedP12R2Key, storageProvider: "r2" } : { p12: p12File.base64 }),
+        p12: p12File.base64,
         p12_filename: p12File.name,
         p12_filesize: p12File.size,
         p12_password: p12Password,
       });
-      if (!saveRes.success) {
-        setVerifyError(saveRes.error || "Failed to persist .p12 keystore.");
-        return;
-      }
-    } catch (e: any) {
-      setVerifyError(e?.message || "Failed to upload .p12 keystore to Cloudflare R2.");
-      showNotification(`⚠️ ${e?.message || "Failed to upload .p12 keystore to R2."}`);
-      return;
+    } catch (e) {
+      console.warn("Could not save P12 to database:", e);
     }
 
     onKeystoreActivated({
       profileId,
       userId,
       signerName,
-      p12Base64: uploadedP12R2Key ? undefined : p12File.base64,
-      p12R2Key: uploadedP12R2Key,
+      p12Base64: p12File.base64,
       p12Password,
       isUnlocked: true,
       hasP12: true,
@@ -3698,8 +3581,9 @@ function P12KeystoreModal({
 // ─── LocalStorage Serialization Helper (Safe for 100-200 files) ────────────
 
 function serializeDocsForLocalStorage(docs: WorkspaceDocument[]): string {
-  // Strip fileObj, large base64 pdfDataUrl, and expiring presigned URLs while keeping R2 keys
-  return JSON.stringify(docs.map(({ fileObj, pdfDataUrl, pdfUrl, signatureUrl, ...rest }) => rest));
+  // Strip both fileObj AND large base64 pdfDataUrl to guarantee zero localStorage quota exceptions,
+  // enabling instant serialization of 100-200 files in under 1 millisecond.
+  return JSON.stringify(docs.map(({ fileObj, pdfDataUrl, ...rest }) => rest));
 }
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
@@ -3921,22 +3805,12 @@ export function SigningWorkspace() {
                 rDoc.fileName ||
                 localDoc.fileName;
 
-              const samePdfKey = Boolean(rDoc.pdfR2Key && rDoc.pdfR2Key === localDoc.pdfR2Key);
-              const sameSigKey = Boolean(rDoc.signatureR2Key && rDoc.signatureR2Key === localDoc.signatureR2Key);
-              const resolvedPdfR2Key = rDoc.pdfR2Key ?? localDoc.pdfR2Key ?? null;
-
               nextMap.set(rDoc.id, {
                 ...localDoc,
                 ...rDoc,
                 fileName: preservedFileName,
-                pdfR2Key: resolvedPdfR2Key,
-                pdfR2Url: rDoc.pdfR2Url ?? localDoc.pdfR2Url ?? null,
-                pdfUrl: rDoc.pdfUrl ?? (samePdfKey ? localDoc.pdfUrl ?? null : null),
-                signatureR2Key: rDoc.signatureR2Key ?? localDoc.signatureR2Key ?? null,
-                signatureUrl: rDoc.signatureUrl ?? (sameSigKey ? localDoc.signatureUrl ?? null : null),
-                storageProvider: rDoc.storageProvider || (resolvedPdfR2Key ? "r2" : localDoc.storageProvider),
-                // Clear stale inline pdfDataUrl whenever record is R2-backed
-                pdfDataUrl: resolvedPdfR2Key ? undefined : rDoc.pdfDataUrl || localDoc.pdfDataUrl,
+                // Prefer remote pdfDataUrl (e.g. if newly signed on another device)
+                pdfDataUrl: rDoc.pdfDataUrl || localDoc.pdfDataUrl,
                 fileObj: localDoc.fileObj,
                 scannedInfo: rDoc.scannedInfo || localDoc.scannedInfo,
               });
@@ -3970,9 +3844,6 @@ export function SigningWorkspace() {
                 !p ||
                 m.id !== p.id ||
                 m.status !== p.status ||
-                m.pdfR2Key !== p.pdfR2Key ||
-                m.pdfUrl !== p.pdfUrl ||
-                m.signatureR2Key !== p.signatureR2Key ||
                 (m.pdfDataUrl?.length || 0) !== (p.pdfDataUrl?.length || 0) ||
                 (m.counterSigners?.length || 0) !== (p.counterSigners?.length || 0) ||
                 (m.signers?.length || 0) !== (p.signers?.length || 0) ||
@@ -4001,17 +3872,13 @@ export function SigningWorkspace() {
           if (!remoteMatch) return null;
           if (
             remoteMatch.status !== currPreview.status ||
-            remoteMatch.pdfR2Key !== currPreview.pdfR2Key ||
-            remoteMatch.pdfUrl !== currPreview.pdfUrl ||
             (remoteMatch.pdfDataUrl?.length || 0) !== (currPreview.pdfDataUrl?.length || 0) ||
             (remoteMatch.counterSigners?.length || 0) !== (currPreview.counterSigners?.length || 0)
           ) {
             return {
               ...currPreview,
               ...remoteMatch,
-              pdfDataUrl: remoteMatch.pdfR2Key
-                ? undefined
-                : remoteMatch.pdfDataUrl || currPreview.pdfDataUrl,
+              pdfDataUrl: remoteMatch.pdfDataUrl || currPreview.pdfDataUrl,
             };
           }
           return currPreview;
@@ -4256,34 +4123,22 @@ export function SigningWorkspace() {
     setTimeout(() => setNotification(null), 4000);
   };
 
-  const resolveWorkspaceDocPdfBlob = async (doc: WorkspaceDocument): Promise<Blob | null> => {
-    let targetUrl = doc.pdfUrl || undefined;
-    let targetKey = doc.pdfR2Key || undefined;
-    let legacyDataUrl = targetKey ? undefined : doc.pdfDataUrl;
-
-    if (!targetUrl && !legacyDataUrl && !doc.fileObj) {
+  const handleDownload = async (doc: WorkspaceDocument) => {
+    let pdfUrl = doc.pdfDataUrl;
+    if (!pdfUrl && !doc.fileObj) {
       try {
         const fullDoc = await signingWorkspaceApi.getDocument(doc.id);
-        if (fullDoc) {
-          targetUrl = fullDoc.pdfUrl || undefined;
-          targetKey = fullDoc.pdfR2Key || targetKey;
-          if (!targetKey && (fullDoc.pdfDataUrl || fullDoc.pdf_data)) {
-            legacyDataUrl = fullDoc.pdfDataUrl || fullDoc.pdf_data;
-            doc.pdfDataUrl = legacyDataUrl;
-          }
+        if (fullDoc && (fullDoc.pdfDataUrl || fullDoc.pdf_data)) {
+          pdfUrl = fullDoc.pdfDataUrl || fullDoc.pdf_data;
+          doc.pdfDataUrl = pdfUrl;
         }
       } catch {}
-
-      if (!targetUrl && !targetKey && !legacyDataUrl) {
+      if (!pdfUrl) {
         try {
           const full = await dtrStorageApi.getRecord(doc.id);
-          if (full) {
-            targetUrl = full.pdfUrl || undefined;
-            targetKey = full.pdfR2Key || targetKey;
-            if (!targetKey && full.pdfDataUrl) {
-              legacyDataUrl = full.pdfDataUrl;
-              doc.pdfDataUrl = full.pdfDataUrl;
-            }
+          if (full?.pdfDataUrl) {
+            pdfUrl = full.pdfDataUrl;
+            doc.pdfDataUrl = full.pdfDataUrl;
           }
         } catch (e) {
           console.warn("Failed to load PDF for download:", e);
@@ -4291,68 +4146,53 @@ export function SigningWorkspace() {
       }
     }
 
-    // 1. Fetch R2-backed PDF directly from presigned R2 GET URL (with 403 refresh via r2Key)
-    if (targetUrl || targetKey) {
-      const bytes = await fetchR2PdfBytes(targetUrl, targetKey);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      return new Blob([copy.buffer], { type: "application/pdf" });
-    }
+    const targetFilename = formatTargetPdfFilename(doc);
+    let blob: Blob | null = null;
 
-    // 2. Legacy base64 / blob URL fallback
-    if (legacyDataUrl) {
-      if (legacyDataUrl.startsWith("blob:")) {
+    // 1. Download cryptographically signed PDF or remote data if available
+    if (pdfUrl) {
+      if (pdfUrl.startsWith("blob:")) {
         try {
-          const res = await fetch(legacyDataUrl);
+          const res = await fetch(pdfUrl);
           const buf = await res.arrayBuffer();
           if (buf.byteLength > 0) {
-            return new Blob([buf], { type: "application/pdf" });
+            blob = new Blob([buf], { type: "application/pdf" });
           }
         } catch {}
       }
-      try {
-        const base64 = (legacyDataUrl.includes(",") ? legacyDataUrl.split(",")[1] : legacyDataUrl).replace(/\s/g, "");
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
+      if (!blob) {
+        try {
+          const base64 = (pdfUrl.includes(",") ? pdfUrl.split(",")[1] : pdfUrl).replace(/\s/g, "");
+          const binary = atob(base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          blob = new Blob([bytes], { type: "application/pdf" });
+        } catch (err) {
+          console.warn("Could not decode base64 pdfUrl:", err);
         }
-        return new Blob([bytes], { type: "application/pdf" });
-      } catch (err) {
-        console.warn("Could not decode base64 pdfDataUrl:", err);
       }
     }
 
-    // 3. Local File object fallback
-    if (doc.fileObj) {
+    // 2. Download original uploaded file
+    if (!blob && doc.fileObj) {
       try {
         const buf = await doc.fileObj.arrayBuffer();
         if (buf.byteLength > 0) {
-          return new Blob([buf], { type: "application/pdf" });
+          blob = new Blob([buf], { type: "application/pdf" });
         }
       } catch {}
     }
 
-    // 4. Transmittal fallback ONLY for records without an R2 key or embedded binary
-    try {
-      const pdfBytes = await generateWorkspaceFallbackPdfBytes(doc);
-      const copy = new Uint8Array(pdfBytes.byteLength);
-      copy.set(pdfBytes);
-      return new Blob([copy.buffer], { type: "application/pdf" });
-    } catch (err) {
-      console.error("Failed to generate fallback PDF:", err);
-      return null;
-    }
-  };
-
-  const handleDownload = async (doc: WorkspaceDocument) => {
-    const targetFilename = formatTargetPdfFilename(doc);
-    let blob: Blob | null = null;
-    try {
-      blob = await resolveWorkspaceDocPdfBlob(doc);
-    } catch (err: any) {
-      showNotif(`⚠️ ${err?.message || `Cloudflare R2 storage is unavailable for ${targetFilename}`}`);
-      return;
+    // 3. Fallback: Generate real, valid PDF transmittal document (Never .txt)
+    if (!blob) {
+      try {
+        const pdfBytes = await generateWorkspaceFallbackPdfBytes(doc);
+        blob = new Blob([pdfBytes], { type: "application/pdf" });
+      } catch (err) {
+        console.error("Failed to generate fallback PDF for single download:", err);
+      }
     }
 
     if (!blob) {
@@ -4375,18 +4215,80 @@ export function SigningWorkspace() {
   const getDocumentFile = async (
     doc: WorkspaceDocument
   ): Promise<{ fileName: string; blob: Blob } | null> => {
-    const targetFilename = formatTargetPdfFilename(doc);
-    try {
-      const blob = await resolveWorkspaceDocPdfBlob(doc);
-      if (!blob) return null;
-      return {
-        fileName: targetFilename,
-        blob,
-      };
-    } catch (err) {
-      console.warn(`Failed to fetch R2 PDF for batch item ${doc.id}:`, err);
-      return null;
+    let pdfUrl = doc.pdfDataUrl;
+    if (!pdfUrl && !doc.fileObj) {
+      try {
+        const fullDoc = await signingWorkspaceApi.getDocument(doc.id);
+        if (fullDoc && (fullDoc.pdfDataUrl || fullDoc.pdf_data)) {
+          pdfUrl = fullDoc.pdfDataUrl || fullDoc.pdf_data;
+          doc.pdfDataUrl = pdfUrl;
+        }
+      } catch {}
+      if (!pdfUrl) {
+        try {
+          const full = await dtrStorageApi.getRecord(doc.id);
+          if (full?.pdfDataUrl) {
+            pdfUrl = full.pdfDataUrl;
+            doc.pdfDataUrl = full.pdfDataUrl;
+          }
+        } catch (e) {
+          console.warn("Failed to load PDF for batch download:", e);
+        }
+      }
     }
+
+    const targetFilename = formatTargetPdfFilename(doc);
+    let blob: Blob | null = null;
+
+    if (pdfUrl) {
+      if (pdfUrl.startsWith("blob:")) {
+        try {
+          const res = await fetch(pdfUrl);
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength > 0) {
+            blob = new Blob([buf], { type: "application/pdf" });
+          }
+        } catch {}
+      }
+      if (!blob) {
+        try {
+          const base64 = (pdfUrl.includes(",") ? pdfUrl.split(",")[1] : pdfUrl).replace(/\s/g, "");
+          const binary = atob(base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          blob = new Blob([bytes], { type: "application/pdf" });
+        } catch (e) {
+          console.warn("Error decoding pdfUrl for batch doc:", doc.id, e);
+        }
+      }
+    }
+
+    if (!blob && doc.fileObj) {
+      try {
+        const buf = await doc.fileObj.arrayBuffer();
+        if (buf.byteLength > 0) {
+          blob = new Blob([buf], { type: "application/pdf" });
+        }
+      } catch {}
+    }
+
+    if (!blob) {
+      try {
+        const pdfBytes = await generateWorkspaceFallbackPdfBytes(doc);
+        blob = new Blob([pdfBytes], { type: "application/pdf" });
+      } catch (err) {
+        console.error("Failed to generate fallback PDF for batch item:", err);
+      }
+    }
+
+    if (!blob) return null;
+
+    return {
+      fileName: targetFilename,
+      blob,
+    };
   };
 
   // High-performance batch download for selected or all documents into a ZIP archive
@@ -4509,20 +4411,14 @@ export function SigningWorkspace() {
               (p.Name && effectiveSignerName && p.Name.toLowerCase().includes(effectiveSignerName.toLowerCase()))
           ) || null;
 
-        fallbackKeystoreProfile = all.find((p) => p.hasP12 || p.p12 || p.p12R2Key) || null;
+        fallbackKeystoreProfile = all.find((p) => p.hasP12 || p.p12) || null;
       }
     } catch (err) {
       console.warn("Could not load digital signature profile:", err);
     }
 
-    // Signature image & R2 key: check activeKeystore first, then chosen user's profile
-    const signatureR2Key =
-      activeKeystore?.signatureR2Key || userSigProfile?.signatureR2Key || null;
-    let signatureImage =
-      activeKeystore?.signatureImage ||
-      userSigProfile?.signatureUrl ||
-      userSigProfile?.image_digiSigned ||
-      null;
+    // Signature image: check activeKeystore first, then chosen user's profile
+    let signatureImage = activeKeystore?.signatureImage || userSigProfile?.image_digiSigned || null;
     const isReneJane =
       matchNames(effectiveSignerName, "Rene Jane Rosendo Buena") ||
       matchNames(effectiveSignerName, "Rene Jane R. Buena") ||
@@ -4541,16 +4437,8 @@ export function SigningWorkspace() {
 
     if (signatureImage) {
       try {
-        const resolvedSigDataUrl = isDataUrl(signatureImage)
-          ? signatureImage
-          : await resolveImageToDataUrl(signatureImage).catch(() => null);
-        if (resolvedSigDataUrl && isDataUrl(resolvedSigDataUrl)) {
-          signatureImageBytes = base64ToUint8Array(resolvedSigDataUrl);
-          signatureImageType =
-            resolvedSigDataUrl.includes("image/jpeg") || resolvedSigDataUrl.includes("image/jpg")
-              ? "jpg"
-              : "png";
-        }
+        signatureImageBytes = base64ToUint8Array(signatureImage);
+        signatureImageType = (signatureImage.includes("image/jpeg") || signatureImage.includes("image/jpg")) ? "jpg" : "png";
       } catch (e) {
         console.warn("Could not pre-decode signature image bytes:", e);
       }
@@ -4562,7 +4450,7 @@ export function SigningWorkspace() {
     // 3. Fallback keystore profile
     const chosenP12Profile = (activeKeystore?.p12Base64 || activeKeystore?.profileId)
       ? activeKeystore
-      : (userSigProfile?.hasP12 || userSigProfile?.p12 || userSigProfile?.p12R2Key)
+      : (userSigProfile?.hasP12 || userSigProfile?.p12)
       ? userSigProfile
       : fallbackKeystoreProfile;
 
@@ -4571,21 +4459,15 @@ export function SigningWorkspace() {
       activeKeystore?.profileId ||
       chosenP12Profile?.p12Base64 ||
       chosenP12Profile?.p12 ||
-      chosenP12Profile?.p12R2Key ||
       chosenP12Profile?.hasP12
     );
 
     const p12Options = hasP12Available
       ? {
-          profileId:
-            activeKeystore?.profileId ||
-            (userSigProfile?.p12 || userSigProfile?.hasP12 ? userSigProfile.id : chosenP12Profile?.id),
-          user_Id:
-            activeKeystore?.userId ||
-            (userSigProfile?.p12 || userSigProfile?.hasP12 ? userSigProfile.user_Id : chosenP12Profile?.user_Id),
+          profileId: activeKeystore?.profileId || (userSigProfile?.p12 ? userSigProfile.id : chosenP12Profile?.id),
+          user_Id: activeKeystore?.userId || (userSigProfile?.p12 ? userSigProfile.user_Id : chosenP12Profile?.user_Id),
           p12Base64: activeKeystore?.p12Base64 || userSigProfile?.p12 || chosenP12Profile?.p12 || undefined,
           p12Password: activeKeystore?.p12Password || userSigProfile?.p12_password,
-          signatureR2Key: signatureR2Key || undefined,
           signerName: effectiveSignerName, // strictly the chosen user name
           signerRole: "supervisor" as const,
         }
@@ -4595,7 +4477,6 @@ export function SigningWorkspace() {
       userSigProfile,
       effectiveSignerName,
       signatureImage,
-      signatureR2Key,
       signatureImageBytes,
       signatureImageType,
       isProfileOwnerMatch: true,
@@ -4639,13 +4520,7 @@ export function SigningWorkspace() {
       const p12Options = signerCtx.p12Options;
 
       // If user has no active P12, do NOT silently sign as another person! Prompt them to unlock their certificate.
-      if (
-        !p12Options &&
-        !activeKeystoreProfile?.isUnlocked &&
-        !signerCtx.userSigProfile?.p12 &&
-        !signerCtx.userSigProfile?.hasP12 &&
-        !signerCtx.userSigProfile?.p12R2Key
-      ) {
+      if (!p12Options && !activeKeystoreProfile?.isUnlocked && !signerCtx.userSigProfile?.p12) {
         showNotif(`⚠️ No active PNPKI .p12 certificate for "${effectiveSignerName}". Please ensure your .p12 certificate is configured.`);
         if (isAceUser) {
           setIsP12KeystoreModalOpen(true);
@@ -4666,6 +4541,10 @@ export function SigningWorkspace() {
         !signerToMatch.toLowerCase().includes("system") &&
         !signerToMatch.toLowerCase().includes("admin");
 
+      // Accurately resolve which signature line in the document to target:
+      // If the signer (e.g. asSigner / activeKeystore) is explicitly in the document's required signers list, target their line.
+      // Otherwise, if the user is signing an employee's document (e.g. Ace Malto) using an authorized keystore (e.g. Annabel),
+      // the signature must be anchored directly above the document's target personnel name (ACE MATA MALTO)!
       const signerInDocSigners = doc.requiredSigners.find((req) => matchNames(req, signerToMatch));
 
       // Explicit targetSignatoryName on options takes precedence as targetPersonnelName
@@ -4677,6 +4556,11 @@ export function SigningWorkspace() {
         ? (options?.counterSignTargetPersonnel || doc.targetPersonnel || currentUserName).trim()
         : (signerInDocSigners || doc.targetPersonnel || matchedRequiredSigner || (isSignerSpecificPerson ? signerToMatch : "") || currentUserName).trim();
 
+      // If user is Regional Director / ARD, or signing on behalf of RD/ARD, target the RD/ARD/Approval signatory line.
+      // The !asSigner restriction is removed so that Regional Director / Section D / approval matching is NEVER suppressed
+      // when signing via an active keystore profile (e.g., Annabel Cortez)!
+      // When the document has an unfulfilled Section D / Regional Director / Approval signatory (e.g. "ACEMATA MALTO"),
+      // ensure targetPersonnelName resolves to that approval line rather than falling back to doc.targetPersonnel ("NORLY A. TABO").
       if (!isCounter && !explicitTargetSignatory && (!matchedRequiredSigner || !matchNames(matchedRequiredSigner, effectiveSignerName))) {
         const rdSigner = doc.signers.find(
           (s) =>
@@ -4695,6 +4579,7 @@ export function SigningWorkspace() {
         if (rdSigner && rdSigner.name) {
           targetPersonnelName = rdSigner.name.trim();
         } else {
+          // Check doc.requiredSigners for any unfulfilled Section D / Approval / Regional Director line
           const pendingApprovalReq = doc.requiredSigners.find((req) => {
             const sObj = doc.signers.find((s) => matchNames(s.name, req));
             if (sObj?.status === "signed") return false;
@@ -4725,37 +4610,25 @@ export function SigningWorkspace() {
         }
       }
 
-      const originalFileName = doc.fileObj?.name || doc.fileName;
-      let signedR2Key: string | null = doc.pdfR2Key ?? null;
-      let signedPdfUrl: string | null = doc.pdfUrl ?? null;
-      let signedFileSize = doc.fileSize;
-      let signedPdfDataUrl = doc.pdfR2Key ? undefined : doc.pdfDataUrl;
+      let signedPdfDataUrl = doc.pdfDataUrl;
+      let signedFileObj: File | null = null;
       let signatureCoords: any = null;
 
-      let sourceR2Key = doc.pdfR2Key || undefined;
-      let sourcePdfUrl = doc.pdfUrl || undefined;
-      let currentPdfDataUrl = doc.pdfR2Key ? undefined : doc.pdfDataUrl;
-
-      if (!doc.fileObj && !sourcePdfUrl && !sourceR2Key && (!currentPdfDataUrl || !currentPdfDataUrl.startsWith("data:application/pdf"))) {
+      let currentPdfDataUrl = doc.pdfDataUrl;
+      if (!doc.fileObj && (!currentPdfDataUrl || !currentPdfDataUrl.startsWith("data:application/pdf"))) {
         try {
           const swDoc = await signingWorkspaceApi.getDocument(doc.id);
-          if (swDoc) {
-            sourceR2Key = swDoc.pdfR2Key || sourceR2Key;
-            sourcePdfUrl = swDoc.pdfUrl || sourcePdfUrl;
-            if (!sourceR2Key && (swDoc.pdfDataUrl || swDoc.pdf_data)) {
-              currentPdfDataUrl = swDoc.pdfDataUrl || swDoc.pdf_data;
-            }
+          if (swDoc && (swDoc.pdfDataUrl || swDoc.pdf_data)) {
+            currentPdfDataUrl = swDoc.pdfDataUrl || swDoc.pdf_data;
+            doc.pdfDataUrl = currentPdfDataUrl;
           }
         } catch {}
-        if (!sourceR2Key && !sourcePdfUrl && !currentPdfDataUrl) {
+        if (!currentPdfDataUrl) {
           try {
             const fullRec = await dtrStorageApi.getRecord(doc.id);
-            if (fullRec) {
-              sourceR2Key = fullRec.pdfR2Key || sourceR2Key;
-              sourcePdfUrl = fullRec.pdfUrl || sourcePdfUrl;
-              if (!sourceR2Key && fullRec.pdfDataUrl) {
-                currentPdfDataUrl = fullRec.pdfDataUrl;
-              }
+            if (fullRec?.pdfDataUrl) {
+              currentPdfDataUrl = fullRec.pdfDataUrl;
+              doc.pdfDataUrl = fullRec.pdfDataUrl;
             }
           } catch (e) {
             console.warn("Could not fetch remote PDF data for signing:", e);
@@ -4763,73 +4636,39 @@ export function SigningWorkspace() {
         }
       }
 
-      let pdfBytes: Uint8Array | null = null;
-      if (doc.fileObj && /\.pdf$/i.test(doc.fileObj.name || "")) {
-        const buffer = await doc.fileObj.arrayBuffer();
-        pdfBytes = new Uint8Array(buffer);
-      } else if (sourcePdfUrl || sourceR2Key) {
-        pdfBytes = await fetchR2PdfBytes(sourcePdfUrl, sourceR2Key);
-      } else if (currentPdfDataUrl && currentPdfDataUrl.startsWith("data:application/pdf")) {
-        pdfBytes = base64ToUint8Array(currentPdfDataUrl);
-      }
-
-      if (pdfBytes) {
-        // Ensure source PDF is in R2 so signing happens server-to-R2 without multi-MB base64 round-trips
-        if (!sourceR2Key) {
-          const putSource = await uploadBlobToR2(pdfBytes, {
-            folder: "signing-workspace",
-            filename: originalFileName,
-            contentType: "application/pdf",
-            entityId: doc.id,
-          });
-          sourceR2Key = putSource.key;
+      // If binary PDF file is present, perform cryptographic signing via incremental chaining
+      if (doc.fileObj || (currentPdfDataUrl && currentPdfDataUrl.startsWith("data:application/pdf"))) {
+        let pdfBytes: Uint8Array | null = null;
+        if (doc.fileObj) {
+          const buffer = await doc.fileObj.arrayBuffer();
+          pdfBytes = new Uint8Array(buffer);
+        } else if (currentPdfDataUrl) {
+          pdfBytes = base64ToUint8Array(currentPdfDataUrl);
         }
 
-        const counterSignIdx = doc.counterSigners?.length || 0;
-        const signOut = await signUploadedPersonnelPdfBytes(
-          pdfBytes,
-          targetPersonnelName,
-          signatureImage,
-          {
-            ...p12Options,
-            sourceR2Key,
-            uploadToR2: true,
-            targetFolder: "signing-workspace",
-            outputFilename: originalFileName,
-            signatureR2Key: signerCtx.signatureR2Key || p12Options?.signatureR2Key || undefined,
-          },
-          {
-            ...options,
-            isCounterSign: isCounter,
-            counterSignIndex: counterSignIdx,
-            counterSignPosition: counterPos,
-            signerName: effectiveSignerName,
-            targetSignatoryName: targetPersonnelName,
-            preloadedImageBytes: signerCtx.signatureImageBytes,
-            preloadedImageType: signerCtx.signatureImageType,
-          }
-        );
+        if (pdfBytes) {
+          const counterSignIdx = doc.counterSigners?.length || 0;
+          const { bytes, signatureCoordinates } =
+            await signUploadedPersonnelPdfBytes(
+              pdfBytes,
+              targetPersonnelName,
+              signatureImage,
+              p12Options,
+              {
+                ...options,
+                isCounterSign: isCounter,
+                counterSignIndex: counterSignIdx,
+                counterSignPosition: counterPos,
+                signerName: effectiveSignerName,
+                targetSignatoryName: targetPersonnelName,
+                preloadedImageBytes: signerCtx.signatureImageBytes,
+                preloadedImageType: signerCtx.signatureImageType,
+              }
+            );
 
-        signatureCoords = signOut.signatureCoordinates;
-        if (signOut.signedR2Key) {
-          signedR2Key = signOut.signedR2Key;
-          signedPdfUrl = signOut.signedPdfUrl ?? null;
-          signedPdfDataUrl = undefined;
-          if (signOut.sizeBytes) {
-            signedFileSize = formatFileSize(signOut.sizeBytes);
-          }
-        } else {
-          // Unsigned visual stamp fallback: upload signed bytes directly to R2
-          const putSigned = await uploadBlobToR2(signOut.bytes, {
-            folder: "signing-workspace",
-            filename: originalFileName,
-            contentType: "application/pdf",
-            entityId: doc.id,
-          });
-          signedR2Key = putSigned.key;
-          signedPdfUrl = null;
-          signedPdfDataUrl = undefined;
-          signedFileSize = formatFileSize(putSigned.sizeBytes);
+          signatureCoords = signatureCoordinates;
+          signedPdfDataUrl = `data:application/pdf;base64,${arrayBufferToBase64(bytes)}`;
+          signedFileObj = new File([bytes], doc.fileObj?.name || doc.fileName, { type: "application/pdf" });
         }
       }
 
@@ -4838,6 +4677,7 @@ export function SigningWorkspace() {
       const updatedCounterSigners = [...(doc.counterSigners || [])];
 
       if (isCounter) {
+        // Add to counter-signers list (placed BESIDE the name in 15px box)
         const appliedPos = signatureCoords?.appliedPosition || counterPos;
         updatedCounterSigners.push({
           name: effectiveSignerName,
@@ -4849,6 +4689,7 @@ export function SigningWorkspace() {
           position: appliedPos,
         });
       } else {
+        // Update matching target signatory or effective signer (placed ABOVE the name)
         const matchIdx = updatedSigners.findIndex(
           (s) =>
             matchNames(s.name, targetPersonnelName) ||
@@ -4909,28 +4750,24 @@ export function SigningWorkspace() {
         ? `Counter-signed placed ${signatureCoords?.appliedPosition || counterPos} personnel "${targetPersonnelName}"`
         : `Signed directly ABOVE personnel "${targetPersonnelName}"`;
 
-      const effectiveSigR2Key = signerCtx.signatureR2Key ?? doc.signatureR2Key ?? null;
+      const originalFileName = doc.fileObj?.name || doc.fileName;
+
       const updatedDoc: WorkspaceDocument & { storagePayload?: any } = {
         ...doc,
         fileName: originalFileName,
-        fileSize: signedFileSize,
-        fileObj: signedR2Key ? undefined : doc.fileObj,
+        fileObj: signedFileObj || doc.fileObj,
         status: newStatus,
         requiredSigners: updatedRequired,
         signers: updatedSigners,
         counterSigners: updatedCounterSigners,
-        pdfR2Key: signedR2Key,
-        pdfUrl: signedPdfUrl,
-        signatureR2Key: effectiveSigR2Key,
-        storageProvider: signedR2Key ? "r2" : doc.storageProvider,
-        pdfDataUrl: signedR2Key ? undefined : signedPdfDataUrl,
+        pdfDataUrl: signedPdfDataUrl,
         notes: signatureCoords
           ? `${placementDesc} on page ${signatureCoords.pageIndex + 1} (${signatureCoords.detectedReason})`
           : placementDesc,
         selected: false,
       };
 
-      // Share exact same R2 key in Turso dtr_storage table (module = 'SIGNING_WORKSPACE')
+      // Asynchronously update in Turso dtr_storage table (module = 'SIGNING_WORKSPACE')
       const signStoragePayload = {
         id: updatedDoc.id,
         userId: String(liveUser?.id || "USER-001"),
@@ -4947,10 +4784,7 @@ export function SigningWorkspace() {
         submittedDate: updatedDoc.uploadedAt,
         pdfFileName: originalFileName,
         pdfFileSize: updatedDoc.fileSize,
-        ...(signedR2Key
-          ? { pdfR2Key: signedR2Key, storageProvider: "r2" as const }
-          : { pdfDataUrl: signedPdfDataUrl }),
-        ...(effectiveSigR2Key ? { signatureR2Key: effectiveSigR2Key } : {}),
+        pdfDataUrl: signedPdfDataUrl,
         docType: "AR",
         hasP12: Boolean(p12Options),
         signerName: effectiveSignerName,
@@ -4979,10 +4813,7 @@ export function SigningWorkspace() {
             requiredSigners: updatedDoc.requiredSigners,
             signers: updatedDoc.signers,
             scannedInfo: updatedDoc.scannedInfo,
-            ...(signedR2Key
-              ? { pdfR2Key: signedR2Key, storageProvider: "r2" }
-              : { pdfDataUrl: signedPdfDataUrl }),
-            ...(effectiveSigR2Key ? { signatureR2Key: effectiveSigR2Key } : {}),
+            pdfDataUrl: signedPdfDataUrl,
             province: liveUser?.province || "Regional Office",
             sectionDivision: "Regional Office V",
             notes: updatedDoc.notes,
@@ -5030,10 +4861,6 @@ export function SigningWorkspace() {
     if (previewDoc && previewDoc.id === id) {
       setPreviewDoc(updated);
     }
-    if (updated.status === "failed") {
-      showNotif(`⚠️ ${updated.notes || "Failed to digitally sign document."}`);
-      return;
-    }
     showNotif(`✓ Signed successfully ABOVE personnel name${targetDesc} (preserved in Acrobat).`);
   };
 
@@ -5047,10 +4874,6 @@ export function SigningWorkspace() {
     setDocuments((prev) => prev.map((d) => (d.id === id ? updated : d)));
     if (previewDoc && previewDoc.id === id) {
       setPreviewDoc(updated);
-    }
-    if (updated.status === "failed") {
-      showNotif(`⚠️ ${updated.notes || "Failed to counter-sign document."}`);
-      return;
     }
     showNotif(`✓ Counter-signed successfully strictly ABOVE personnel name with clean 5-8px gap.`);
   };
@@ -5080,14 +4903,7 @@ export function SigningWorkspace() {
           signers: doc.signers,
           counterSigners: doc.counterSigners,
           scannedInfo: doc.scannedInfo,
-          ...(doc.pdfR2Key
-            ? {
-                pdfR2Key: doc.pdfR2Key,
-                pdfR2Url: doc.pdfR2Url ?? null,
-                storageProvider: doc.storageProvider || "r2",
-              }
-            : { pdfDataUrl: doc.pdfDataUrl }),
-          ...(doc.signatureR2Key ? { signatureR2Key: doc.signatureR2Key } : {}),
+          pdfDataUrl: doc.pdfDataUrl,
           notes: doc.notes,
           province: doc.province,
         })
@@ -5101,14 +4917,6 @@ export function SigningWorkspace() {
         pdfFileSize: doc.fileSize,
         status: doc.status,
         submittedDate: doc.uploadedAt,
-        ...(doc.pdfR2Key
-          ? {
-              pdfR2Key: doc.pdfR2Key,
-              pdfR2Url: doc.pdfR2Url ?? null,
-              storageProvider: doc.storageProvider || "r2",
-            }
-          : {}),
-        ...(doc.signatureR2Key ? { signatureR2Key: doc.signatureR2Key } : {}),
         remarks: JSON.stringify(remarksPayload),
       } as any).catch(() => {});
 
@@ -5119,7 +4927,6 @@ export function SigningWorkspace() {
           module: "SIGNING_WORKSPACE",
           pdfFileName: originalFileName,
           status: doc.status,
-          pdfR2Key: doc.pdfR2Key ?? null,
           remarks: JSON.stringify(remarksPayload),
         } as any,
         id: doc.id,
@@ -5151,37 +4958,23 @@ export function SigningWorkspace() {
       if (activeDoc.fileObj) {
         const ab = await activeDoc.fileObj.arrayBuffer();
         pdfBytes = new Uint8Array(ab);
-      } else if (activeDoc.pdfUrl || activeDoc.pdfR2Key) {
-        pdfBytes = await fetchR2PdfBytes(activeDoc.pdfUrl, activeDoc.pdfR2Key);
       } else if (activeDoc.pdfDataUrl) {
         pdfBytes = base64ToUint8Array(activeDoc.pdfDataUrl);
       } else {
-        let targetUrl: string | undefined;
-        let targetKey: string | undefined;
         let pdfData: string | undefined;
         try {
           const swDoc = await signingWorkspaceApi.getDocument(activeDoc.id);
-          if (swDoc) {
-            targetUrl = swDoc.pdfUrl || undefined;
-            targetKey = swDoc.pdfR2Key || undefined;
-            if (!targetKey && (swDoc.pdfDataUrl || swDoc.pdf_data)) {
-              pdfData = swDoc.pdfDataUrl || swDoc.pdf_data;
-            }
+          if (swDoc && (swDoc.pdfDataUrl || swDoc.pdf_data)) {
+            pdfData = swDoc.pdfDataUrl || swDoc.pdf_data;
           }
         } catch {}
-        if (!targetUrl && !targetKey && !pdfData) {
+        if (!pdfData) {
           try {
             const full = await dtrStorageApi.getRecord(activeDoc.id);
-            if (full) {
-              targetUrl = full.pdfUrl || undefined;
-              targetKey = full.pdfR2Key || undefined;
-              if (!targetKey && full.pdfDataUrl) pdfData = full.pdfDataUrl;
-            }
+            if (full?.pdfDataUrl) pdfData = full.pdfDataUrl;
           } catch {}
         }
-        if (targetUrl || targetKey) {
-          pdfBytes = await fetchR2PdfBytes(targetUrl, targetKey);
-        } else if (pdfData) {
+        if (pdfData) {
           activeDoc.pdfDataUrl = pdfData;
           pdfBytes = base64ToUint8Array(pdfData);
         }
@@ -5226,10 +5019,6 @@ export function SigningWorkspace() {
 
     setIsSingleCounterSigning(false);
     setCounterSignDocTarget(null);
-    if (updated.status === "failed") {
-      showNotif(`⚠️ ${updated.notes || "Failed to counter-sign document."}`);
-      return;
-    }
     showNotif(`✓ Counter-signed ${position === "bottom" ? "below" : "beside"} "${targetPersonnel}" (sign on left, DigiSigned on right).`);
   };
 
@@ -5497,6 +5286,14 @@ export function SigningWorkspace() {
     const activeEmpId = String(activeUser?.employeeId || "EMP-001");
 
     await asyncPool(2, itemsToUpload, async (item) => {
+      let dataUrl: string | undefined = undefined;
+      try {
+        dataUrl = await fileToDataUrl(item.file);
+        item.doc.pdfDataUrl = dataUrl;
+      } catch (err) {
+        console.warn(`Failed reading file data for ${item.doc.fileName}:`, err);
+      }
+
       const originalFileName = item.file?.name || item.doc.fileName;
       item.doc.fileName = originalFileName;
 
@@ -5511,20 +5308,11 @@ export function SigningWorkspace() {
 
       let itemSuccess = false;
       let lastErr = "";
-      let uploadedKey: string | null = null;
-      let uploadedPublicUrl: string | null = null;
-      let returnedPdfUrl: string | null = null;
 
-      try {
-        const put = await uploadFileToR2(item.file, {
-          folder: "signing-workspace",
-          filename: originalFileName,
-          contentType: resolveWorkspaceMimeType(item.file),
-          entityId: item.doc.id,
-        });
-        uploadedKey = put.key;
-        uploadedPublicUrl = put.publicUrl;
-
+      const isPdfFile = originalFileName.toLowerCase().endsWith(".pdf");
+      if (isPdfFile && (!dataUrl || dataUrl.length < 50)) {
+        lastErr = "Failed reading PDF binary stream before upload";
+      } else {
         for (let attempt = 1; attempt <= 2; attempt++) {
           try {
             const res = await signingWorkspaceApi.saveDocument({
@@ -5538,16 +5326,13 @@ export function SigningWorkspace() {
               requiredSigners: item.doc.requiredSigners,
               signers: item.doc.signers,
               scannedInfo: item.doc.scannedInfo,
-              pdfR2Key: uploadedKey,
-              pdfR2Url: uploadedPublicUrl,
-              storageProvider: "r2",
+              pdfDataUrl: dataUrl,
               province: item.doc.province || userProv,
               notes: item.doc.notes,
             });
 
             if (res && res.success !== false) {
               itemSuccess = true;
-              returnedPdfUrl = res.document?.pdfUrl ?? null;
               break;
             }
             lastErr = res?.error || `Upload failed on attempt ${attempt}`;
@@ -5559,12 +5344,10 @@ export function SigningWorkspace() {
             await new Promise((r) => setTimeout(r, 150));
           }
         }
-      } catch (e: any) {
-        lastErr = e?.message || "Direct R2 upload failed";
       }
 
-      if (itemSuccess && uploadedKey) {
-        // Share the exact same pdfR2Key in dtrStorageApi (zero duplicate upload, zero base64 payload)
+      if (itemSuccess) {
+        // Replicate to legacy dtrStorageApi in the background only when save succeeded with binary
         const uploadPayload = {
           id: item.doc.id,
           userId: activeUserId,
@@ -5581,9 +5364,7 @@ export function SigningWorkspace() {
           submittedDate: item.doc.uploadedAt,
           pdfFileName: originalFileName,
           pdfFileSize: item.doc.fileSize,
-          pdfR2Key: uploadedKey,
-          pdfR2Url: uploadedPublicUrl,
-          storageProvider: "r2" as const,
+          pdfDataUrl: dataUrl,
           docType: "AR",
           remarks: JSON.stringify({
             originalFileName,
@@ -5598,20 +5379,7 @@ export function SigningWorkspace() {
         dtrStorageApi.saveRecord(uploadPayload).catch(() => {});
 
         setDocuments((prev) =>
-          prev.map((d) =>
-            d.id === item.doc.id
-              ? {
-                  ...d,
-                  pdfR2Key: uploadedKey,
-                  pdfR2Url: uploadedPublicUrl,
-                  pdfUrl: returnedPdfUrl,
-                  storageProvider: "r2",
-                  pdfDataUrl: undefined,
-                  fileObj: item.file,
-                  isPendingSync: false,
-                }
-              : d
-          )
+          prev.map((d) => (d.id === item.doc.id ? { ...d, pdfDataUrl: dataUrl, fileObj: item.file, isPendingSync: false } : d))
         );
         completedCounter++;
       } else {
@@ -5646,17 +5414,12 @@ export function SigningWorkspace() {
     notifyCrossTabWorkspaceSync("UPLOAD");
 
     if (failedCounter === 0) {
-      showNotif(`✓ All ${newDocs.length} documents uploaded directly to R2 & synced!`);
+      showNotif(`✓ All ${newDocs.length} documents uploaded and synced to Turso Cloud repository!`);
       setTimeout(() => {
         setBatchUploadProgress((curr) => (curr?.failedCount === 0 ? null : curr));
       }, 3500);
     } else {
-      const firstErr = failedCollector[0]?.error;
-      showNotif(
-        firstErr && firstErr.toLowerCase().includes("not configured")
-          ? `⚠️ ${firstErr}`
-          : `⚠️ ${failedCounter} file(s) failed to upload. Click 'Retry Failed' in progress bar to re-sync.`
-      );
+      showNotif(`⚠️ ${failedCounter} file(s) encountered network issues. Click 'Retry Failed' in progress bar to re-sync.`);
       setBatchUploadProgress((prev) =>
         prev
           ? {
@@ -5689,6 +5452,14 @@ export function SigningWorkspace() {
     const activeEmpId = String(activeUser?.employeeId || "EMP-001");
 
     await asyncPool(2, toRetry, async (item) => {
+      let dataUrl = item.doc.pdfDataUrl;
+      if (!dataUrl && item.file) {
+        try {
+          dataUrl = await fileToDataUrl(item.file);
+          item.doc.pdfDataUrl = dataUrl;
+        } catch {}
+      }
+
       const originalFileName = item.file?.name || item.doc.fileName;
       item.doc.fileName = originalFileName;
 
@@ -5703,65 +5474,45 @@ export function SigningWorkspace() {
 
       let itemSuccess = false;
       let lastErr = "";
-      let uploadedKey = item.doc.pdfR2Key || null;
-      let uploadedPublicUrl = item.doc.pdfR2Url || null;
-      let returnedPdfUrl: string | null = null;
 
-      try {
-        if (!uploadedKey && item.file) {
-          const put = await uploadFileToR2(item.file, {
-            folder: "signing-workspace",
-            filename: originalFileName,
-            contentType: resolveWorkspaceMimeType(item.file),
-            entityId: item.doc.id,
-          });
-          uploadedKey = put.key;
-          uploadedPublicUrl = put.publicUrl;
-        }
+      const isPdfFile = originalFileName.toLowerCase().endsWith(".pdf");
+      if (isPdfFile && (!dataUrl || dataUrl.length < 50)) {
+        lastErr = "Failed reading PDF binary stream before retry";
+      } else {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const res = await signingWorkspaceApi.saveDocument({
+              id: item.doc.id,
+              fileName: originalFileName,
+              fileSize: item.doc.fileSize,
+              uploadedAt: item.doc.uploadedAt,
+              uploadedBy: item.doc.uploadedBy,
+              status: item.doc.status,
+              targetPersonnel: item.doc.targetPersonnel,
+              requiredSigners: item.doc.requiredSigners,
+              signers: item.doc.signers,
+              scannedInfo: item.doc.scannedInfo,
+              pdfDataUrl: dataUrl,
+              province: item.doc.province || userProv,
+              notes: item.doc.notes,
+            });
 
-        if (!uploadedKey) {
-          lastErr = "Missing file for R2 upload";
-        } else {
-          for (let attempt = 1; attempt <= 2; attempt++) {
-            try {
-              const res = await signingWorkspaceApi.saveDocument({
-                id: item.doc.id,
-                fileName: originalFileName,
-                fileSize: item.doc.fileSize,
-                uploadedAt: item.doc.uploadedAt,
-                uploadedBy: item.doc.uploadedBy,
-                status: item.doc.status,
-                targetPersonnel: item.doc.targetPersonnel,
-                requiredSigners: item.doc.requiredSigners,
-                signers: item.doc.signers,
-                scannedInfo: item.doc.scannedInfo,
-                pdfR2Key: uploadedKey,
-                pdfR2Url: uploadedPublicUrl,
-                storageProvider: "r2",
-                province: item.doc.province || userProv,
-                notes: item.doc.notes,
-              });
-
-              if (res && res.success !== false) {
-                itemSuccess = true;
-                returnedPdfUrl = res.document?.pdfUrl ?? null;
-                break;
-              }
-              lastErr = res?.error || `Upload failed on attempt ${attempt}`;
-            } catch (e: any) {
-              lastErr = e?.message || "Network error";
+            if (res && res.success !== false) {
+              itemSuccess = true;
+              break;
             }
+            lastErr = res?.error || `Upload failed on attempt ${attempt}`;
+          } catch (e: any) {
+            lastErr = e?.message || "Network error";
+          }
 
-            if (attempt < 2) {
-              await new Promise((r) => setTimeout(r, 150));
-            }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 150));
           }
         }
-      } catch (e: any) {
-        lastErr = e?.message || "Direct R2 upload failed";
       }
 
-      if (itemSuccess && uploadedKey) {
+      if (itemSuccess) {
         const uploadPayload = {
           id: item.doc.id,
           userId: activeUserId,
@@ -5778,9 +5529,7 @@ export function SigningWorkspace() {
           submittedDate: item.doc.uploadedAt,
           pdfFileName: originalFileName,
           pdfFileSize: item.doc.fileSize,
-          pdfR2Key: uploadedKey,
-          pdfR2Url: uploadedPublicUrl,
-          storageProvider: "r2" as const,
+          pdfDataUrl: dataUrl,
           docType: "AR",
           remarks: JSON.stringify({
             originalFileName,
@@ -5794,20 +5543,9 @@ export function SigningWorkspace() {
         };
         dtrStorageApi.saveRecord(uploadPayload).catch(() => {});
 
-        setDocuments((prev) => {
-          const exists = prev.some((d) => d.id === item.doc.id);
-          const nextDoc: WorkspaceDocument = {
-            ...item.doc,
-            pdfR2Key: uploadedKey,
-            pdfR2Url: uploadedPublicUrl,
-            pdfUrl: returnedPdfUrl,
-            storageProvider: "r2",
-            pdfDataUrl: undefined,
-            fileObj: item.file,
-            isPendingSync: false,
-          };
-          return exists ? prev.map((d) => (d.id === item.doc.id ? nextDoc : d)) : [nextDoc, ...prev];
-        });
+        setDocuments((prev) =>
+          prev.map((d) => (d.id === item.doc.id ? { ...d, pdfDataUrl: dataUrl, fileObj: item.file, isPendingSync: false } : d))
+        );
         reCompleted++;
       } else {
         reFailed++;
@@ -5832,7 +5570,7 @@ export function SigningWorkspace() {
       showNotif(`✓ All retried documents successfully synced!`);
       setTimeout(() => setBatchUploadProgress(null), 3500);
     } else {
-      showNotif(`⚠️ ${reFailed} file(s) still failing. Please check R2 / server connectivity.`);
+      showNotif(`⚠️ ${reFailed} file(s) still failing. Please check server connectivity.`);
       setBatchUploadProgress((prev) =>
         prev ? { ...prev, inFlight: false, failedCount: reFailed, failedItems: [...stillFailed] } : null
       );
@@ -5886,35 +5624,23 @@ export function SigningWorkspace() {
     // 1. Pre-fetch and pre-decode user signature credentials ONCE for the entire batch
     const signerCtx = await resolveUserSignerContext(true, asSignerName);
 
-    // 2. Pre-fetch any remote PDFs that lack local binary data or R2 references concurrently
+    // 2. Pre-fetch any remote PDFs that lack local binary data concurrently
     const missingPdfDocs = documentsToProcess.filter(
-      (d) =>
-        !d.fileObj &&
-        !d.pdfUrl &&
-        !d.pdfR2Key &&
-        (!d.pdfDataUrl || !d.pdfDataUrl.startsWith("data:application/pdf"))
+      (d) => !d.fileObj && (!d.pdfDataUrl || !d.pdfDataUrl.startsWith("data:application/pdf"))
     );
     if (missingPdfDocs.length > 0) {
       await asyncPool(8, missingPdfDocs, async (d) => {
         try {
           const swDoc = await signingWorkspaceApi.getDocument(d.id);
-          if (swDoc) {
-            if (swDoc.pdfR2Key) d.pdfR2Key = swDoc.pdfR2Key;
-            if (swDoc.pdfUrl) d.pdfUrl = swDoc.pdfUrl;
-            if (!swDoc.pdfR2Key && (swDoc.pdfDataUrl || swDoc.pdf_data)) {
-              d.pdfDataUrl = swDoc.pdfDataUrl || swDoc.pdf_data;
-            }
+          if (swDoc && (swDoc.pdfDataUrl || swDoc.pdf_data)) {
+            d.pdfDataUrl = swDoc.pdfDataUrl || swDoc.pdf_data;
           }
         } catch {}
-        if (!d.pdfR2Key && !d.pdfUrl && !d.pdfDataUrl) {
+        if (!d.pdfDataUrl) {
           try {
             const fullRec = await dtrStorageApi.getRecord(d.id);
-            if (fullRec) {
-              if (fullRec.pdfR2Key) d.pdfR2Key = fullRec.pdfR2Key;
-              if (fullRec.pdfUrl) d.pdfUrl = fullRec.pdfUrl;
-              if (!fullRec.pdfR2Key && fullRec.pdfDataUrl) {
-                d.pdfDataUrl = fullRec.pdfDataUrl;
-              }
+            if (fullRec?.pdfDataUrl) {
+              d.pdfDataUrl = fullRec.pdfDataUrl;
             }
           } catch (e) {
             console.warn(`Could not pre-fetch remote PDF for doc ${d.id}:`, e);
@@ -5951,14 +5677,7 @@ export function SigningWorkspace() {
             requiredSigners: rem.requiredSigners,
             signers: rem.signers,
             scannedInfo: rem.scannedInfo,
-            ...(rec.pdfR2Key
-              ? {
-                  pdfR2Key: rec.pdfR2Key,
-                  pdfR2Url: rec.pdfR2Url ?? null,
-                  storageProvider: rec.storageProvider || "r2",
-                }
-              : { pdfDataUrl: rec.pdfDataUrl }),
-            ...(rec.signatureR2Key ? { signatureR2Key: rec.signatureR2Key } : {}),
+            pdfDataUrl: rec.pdfDataUrl,
             province: rec.province,
             notes: rem.notes,
           };

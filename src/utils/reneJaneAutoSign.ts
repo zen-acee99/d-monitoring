@@ -1,6 +1,5 @@
 import { PDFDocument, PDFName, rgb, StandardFonts } from "pdf-lib";
 import { dtrGeneratorApi } from "@/services/api";
-import { fetchR2PdfBytes, resolveStaticAssetUrl } from "@/services/r2Client";
 import {
   normalizePdfAnnotations,
   findApprovalSectionCoordinates,
@@ -267,29 +266,13 @@ export function detectSignatureCoordinatesForReneJane(
         return matches[0];
       };
 
-      // Check if departure / arrival section in the bottom table actually has filled dates/times
-      // (The official form note states: "If your official business covers the entire workday and you are not required to return to the office, leave this section blank.")
-      const hasFilledDepartureOrArrival = textItems.some((it) => {
-        if (it.y < height * 0.35 && it.y > height * 0.08) {
-          const t = it.text.trim();
-          if (/\d{1,2}[:.]\d{2}/.test(t) || /\d{1,2}\s+(January|February|March|April|May|June|July|August|September|October|November|December|\d{4})/i.test(t)) {
-            return true;
-          }
-        }
-        return false;
-      });
-
-      // Fixed X-coordinates based on form layout
+      // Fixed X-coordinates based on form layout (derived from testing requirements)
+      // Fixed X-coordinates based on form layout (derived from testing requirements)
       const anchorData = [
         { regex: /APPROVED\s*BY/i, x: 280, yOffset: 20 },
+        { regex: /DATE\s*OF\s*DEPARTURE/i, x: 335, yOffset: -5 },
+        { regex: /DATE\s*OF\s*ARRIVAL/i, x: 350, yOffset: -5 },
       ];
-
-      if (hasFilledDepartureOrArrival) {
-        anchorData.push(
-          { regex: /DATE\s*OF\s*DEPARTURE/i, x: 335, yOffset: -5 },
-          { regex: /DATE\s*OF\s*ARRIVAL/i, x: 350, yOffset: -5 }
-        );
-      }
 
       for (const { regex, x, yOffset } of anchorData) {
         const item = findBestAnchor(regex);
@@ -638,9 +621,6 @@ export async function autoSignPdfWithReneJane(
       if (signResult.success && signResult.signedPdfBase64) {
         finalBytes = base64ToUint8Array(signResult.signedPdfBase64);
         isCryptographic = true;
-      } else if (signResult.success && (signResult.signedPdfUrl || signResult.signedR2Key)) {
-        finalBytes = await fetchR2PdfBytes(signResult.signedPdfUrl, signResult.signedR2Key);
-        isCryptographic = true;
       } else if (signResult.error) {
         console.warn("Backend cryptographic signing returned error, falling back to client visual stamp:", signResult.error);
         throw new Error(signResult.error);
@@ -651,7 +631,7 @@ export async function autoSignPdfWithReneJane(
       // Fallback: ONLY draw client-side visual elements if backend signing failed or is unreachable!
       let embeddedPng;
       try {
-        const resp = await fetch(resolveStaticAssetUrl("/signatures/rene-jane-r-buena-signature.png"));
+        const resp = await fetch("/signatures/rene-jane-r-buena-signature.png");
         const contentType = (resp.headers?.get("content-type") || "").toLowerCase();
         if (resp.ok && !contentType.includes("text/html")) {
           const fetchBytes = new Uint8Array(await resp.arrayBuffer());

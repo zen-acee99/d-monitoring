@@ -6,7 +6,6 @@ import { getAllUsers, setCurrentUser } from "@/services/authStore";
 import { UserRecord, DEFAULT_USERS, cleanEmail, getStoredUsers, saveStoredUsers } from "@/data/userStore";
 import { signInWithGoogle } from "@/services/firebaseAuth";
 import { usersApi } from "@/services/api";
-import { resolveStaticAssetUrl } from "@/services/r2Client";
 
 export function Login() {
   const navigate = useNavigate();
@@ -223,8 +222,7 @@ export function Login() {
     <div className="min-h-screen bg-background-primary flex flex-col justify-center items-center p-4 relative overflow-hidden">
       {/* Uploaded Binary Background Image */}
       <div 
-        className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-30 pointer-events-none mix-blend-screen"
-        style={{ backgroundImage: `url('${resolveStaticAssetUrl("/image.png")}')` }}
+        className="absolute inset-0 bg-[url('/image.png')] bg-cover bg-center bg-no-repeat opacity-30 pointer-events-none mix-blend-screen" 
         aria-hidden="true"
       />
       {/* Dark overlay to ensure card readability */}
@@ -239,7 +237,7 @@ export function Login() {
             {/* DICT Logo (from Side Nav) */}
             <div className="w-[100px] h-[100px] aspect-square bg-background-secondary/90 backdrop-blur-md rounded-2xl flex items-center justify-center border border-border-primary shadow-[0_0_25px_rgba(59,130,246,0.25)] p-2.5 group transition-transform hover:scale-105">
               <img 
-                src={resolveStaticAssetUrl("/dict-logo.png")} 
+                src="/dict-logo.png" 
                 alt="DICT Logo" 
                 className="w-full h-full aspect-square object-contain drop-shadow-md"
               />
@@ -251,7 +249,7 @@ export function Login() {
             {/* Bagong Pilipinas Official Logo */}
             <div className="w-[100px] h-[100px] aspect-square bg-background-secondary/90 backdrop-blur-md rounded-2xl flex items-center justify-center border border-border-primary shadow-[0_0_25px_rgba(234,179,8,0.25)] p-2.5 group transition-transform hover:scale-105">
               <img 
-                src={resolveStaticAssetUrl("/bagong-pilipinas-logo.png")} 
+                src="/bagong-pilipinas-logo.png" 
                 alt="Bagong Pilipinas Logo" 
                 className="w-full h-full aspect-square object-contain drop-shadow-md"
               />

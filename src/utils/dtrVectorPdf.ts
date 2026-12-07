@@ -3,7 +3,6 @@ import { PDFDocument, PDFPage, PDFName, PDFArray, PDFNumber, PDFDict, decodePDFR
 import { DtrConfig, DtrRow, formatPnpkiDate, formatTo12Hour } from "./dtrUtils";
 import { dtrGeneratorApi } from "@/services/api";
 import { DEFAULT_USERS } from "@/data/userStore";
-import { fetchR2PdfBytes, resolveImageToDataUrl, resolveStaticAssetUrl } from "@/services/r2Client";
 
 
 // Helper to convert ArrayBuffer or Uint8Array to Base64 in browser or Node efficiently
@@ -30,22 +29,6 @@ export function base64ToUint8Array(base64: string): Uint8Array {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
-}
-
-async function extractSignedPdfBytes(signResult: {
-  success: boolean;
-  signedPdfBase64?: string;
-  signedPdfUrl?: string;
-  signedR2Key?: string;
-}): Promise<Uint8Array | null> {
-  if (!signResult.success) return null;
-  if (signResult.signedPdfBase64) {
-    return base64ToUint8Array(signResult.signedPdfBase64);
-  }
-  if (signResult.signedPdfUrl || signResult.signedR2Key) {
-    return await fetchR2PdfBytes(signResult.signedPdfUrl, signResult.signedR2Key);
-  }
-  return null;
 }
 
 /**
@@ -120,10 +103,10 @@ export async function preloadFonts(): Promise<FontCache | null> {
   if (cachedFonts) return cachedFonts;
   try {
     const [rReg, rBold, nReg, nItalic] = await Promise.all([
-      fetch(resolveStaticAssetUrl("/fonts/Roboto-Regular.ttf")).then((r) => (r.ok ? r.arrayBuffer() : null)),
-      fetch(resolveStaticAssetUrl("/fonts/Roboto-Bold.ttf")).then((r) => (r.ok ? r.arrayBuffer() : null)),
-      fetch(resolveStaticAssetUrl("/fonts/NotoSerif-Regular.ttf")).then((r) => (r.ok ? r.arrayBuffer() : null)),
-      fetch(resolveStaticAssetUrl("/fonts/NotoSerif-Italic.ttf")).then((r) => (r.ok ? r.arrayBuffer() : null)),
+      fetch("/fonts/Roboto-Regular.ttf").then((r) => (r.ok ? r.arrayBuffer() : null)),
+      fetch("/fonts/Roboto-Bold.ttf").then((r) => (r.ok ? r.arrayBuffer() : null)),
+      fetch("/fonts/NotoSerif-Regular.ttf").then((r) => (r.ok ? r.arrayBuffer() : null)),
+      fetch("/fonts/NotoSerif-Italic.ttf").then((r) => (r.ok ? r.arrayBuffer() : null)),
     ]);
 
     cachedFonts = {
@@ -796,12 +779,6 @@ export interface P12SigningOptions {
   employeeP12Base64?: string;
   employeeP12Password?: string;
   employeeSignerName?: string;
-  sourceR2Key?: string | null;
-  signatureR2Key?: string | null;
-  uploadToR2?: boolean;
-  targetFolder?: "dtr-pdfs" | "signing-workspace";
-  targetR2Key?: string | null;
-  outputFilename?: string;
 }
 
 // Common English / Filipino / document stop words to strictly prevent false-positive name matching
@@ -899,25 +876,8 @@ export async function getSignedDtrVectorPdfBytes(
   signatureImage?: string | null,
   hasP12?: boolean,
   p12Options?: P12SigningOptions | null
-): Promise<{
-  bytes: Uint8Array;
-  resolvedSignerName: string;
-  fileName: string;
-  signedR2Key?: string;
-  signedPdfUrl?: string;
-  sizeBytes?: number;
-}> {
+): Promise<{ bytes: Uint8Array; resolvedSignerName: string; fileName: string }> {
   const fonts = await preloadFonts();
-
-  const [resolvedSignatureImage, resolvedEmpSigImg, resolvedSupSigImg] = await Promise.all([
-    resolveImageToDataUrl(signatureImage).catch(() => signatureImage || undefined),
-    resolveImageToDataUrl(config.employeeSignatureImage).catch(
-      () => config.employeeSignatureImage || undefined
-    ),
-    resolveImageToDataUrl(config.supervisorSignatureImage).catch(
-      () => config.supervisorSignatureImage || undefined
-    ),
-  ]);
 
   const isSupervisorAction =
     (p12Options?.signerRole === "supervisor" && !matchNames(p12Options?.signerName, config.employeeName)) ||
@@ -1052,8 +1012,6 @@ export async function getSignedDtrVectorPdfBytes(
   // Pre-fill config with resolved identities for vector drawing
   const resolvedConfig: DtrConfig = {
     ...config,
-    employeeSignatureImage: resolvedEmpSigImg,
-    supervisorSignatureImage: resolvedSupSigImg,
     employeeHasP12: empHasP12,
     employeeSignerName: empSignerName,
     supervisorHasP12: supHasP12,
@@ -1063,7 +1021,7 @@ export async function getSignedDtrVectorPdfBytes(
   const { doc, employeeSigRects, supervisorSigRects } = generateDtrVectorPdf(
     resolvedConfig,
     rows,
-    resolvedSignatureImage ?? null,
+    signatureImage,
     Boolean(hasP12 || empHasP12 || supHasP12),
     fonts,
     isSupervisorAction ? supSignerName : empSignerName
@@ -1103,24 +1061,14 @@ export async function getSignedDtrVectorPdfBytes(
 
   const uint8ToBase64 = (u8: Uint8Array): string => arrayBufferToBase64(u8);
 
-  const safeName = (config.employeeName || empSignerName || "PERSONNEL")
-    .trim()
-    .replace(/\.p12$/i, "")
-    .replace(/\.pfx$/i, "")
-    .replace(/[^a-zA-Z0-9]/g, "_")
-    .replace(/_+/g, "_")
-    .replace(/^_|_$/g, "");
-  const fileName =
-    config.pdfFileName ||
-    config.fileName ||
-    p12Options?.outputFilename ||
-    `DTR_Form48_${safeName || "PERSONNEL"}_${config.year}.pdf`;
-
-  let lastSignedR2Key: string | undefined;
-  let lastSignedPdfUrl: string | undefined;
-  let lastSizeBytes: number | undefined;
-  const shouldUploadToR2 = Boolean(p12Options?.uploadToR2);
-  const hasSupPass = Boolean(supProfile && supervisorSigRects.length > 0);
+  const base64ToUint8 = (b64: string): Uint8Array => {
+    const binary = atob(b64);
+    const u8 = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      u8[i] = binary.charCodeAt(i);
+    }
+    return u8;
+  };
 
   // -------------------------------------------------------------
   // PASS 1: Employee Digital Signature (Copy 1 & Copy 2 in a single cryptographic revision)
@@ -1128,7 +1076,6 @@ export async function getSignedDtrVectorPdfBytes(
   if (empProfile && employeeSigRects.length > 0) {
     try {
       const rawPdfBase64 = uint8ToBase64(finalUint8);
-      const empUploadToR2 = shouldUploadToR2;
       const empSignResult = await dtrGeneratorApi.signPdfDocument({
         pdfBase64: rawPdfBase64,
         profileId: empProfile.id,
@@ -1142,27 +1089,10 @@ export async function getSignedDtrVectorPdfBytes(
         sigRects: employeeSigRects,
         fieldName: "Personnel_Signature",
         skipVisualText: true,
-        ...(empUploadToR2
-          ? {
-              uploadToR2: true,
-              targetFolder: p12Options?.targetFolder || "dtr-pdfs",
-              outputFilename: fileName,
-              includeBase64: false,
-            }
-          : {}),
       });
 
-      if (empSignResult.success) {
-        if (empSignResult.signedR2Key) {
-          lastSignedR2Key = empSignResult.signedR2Key;
-          lastSignedPdfUrl = empSignResult.signedPdfUrl;
-          lastSizeBytes = empSignResult.sizeBytes;
-        }
-        // Only download Pass 1 bytes if Pass 2 won't chain via sourceR2Key or if caller needs bytes without Pass 2
-        if (!hasSupPass || !empSignResult.signedR2Key) {
-          const signedBytes = await extractSignedPdfBytes(empSignResult);
-          if (signedBytes) finalUint8 = signedBytes;
-        }
+      if (empSignResult.success && empSignResult.signedPdfBase64) {
+        finalUint8 = base64ToUint8(empSignResult.signedPdfBase64);
       }
     } catch (empErr) {
       console.warn("Pass Employee DTR signing warning:", empErr);
@@ -1174,11 +1104,9 @@ export async function getSignedDtrVectorPdfBytes(
   // -------------------------------------------------------------
   if (supProfile && supervisorSigRects.length > 0) {
     try {
-      const useChainedR2 = Boolean(lastSignedR2Key);
+      const currentPdfBase64 = uint8ToBase64(finalUint8);
       const supSignResult = await dtrGeneratorApi.signPdfDocument({
-        ...(useChainedR2
-          ? { sourceR2Key: lastSignedR2Key }
-          : { pdfBase64: uint8ToBase64(finalUint8) }),
+        pdfBase64: currentPdfBase64,
         profileId: supProfile.id,
         user_Id: supProfile.user_Id,
         p12: supProfile.p12 || undefined,
@@ -1190,37 +1118,32 @@ export async function getSignedDtrVectorPdfBytes(
         sigRects: supervisorSigRects,
         fieldName: "Supervisor_Signature",
         skipVisualText: true,
-        ...(shouldUploadToR2 || useChainedR2
-          ? {
-              uploadToR2: true,
-              targetFolder: p12Options?.targetFolder || "dtr-pdfs",
-              outputFilename: fileName,
-              includeBase64: false,
-            }
-          : {}),
       });
 
-      if (supSignResult.success) {
-        if (supSignResult.signedR2Key) {
-          lastSignedR2Key = supSignResult.signedR2Key;
-          lastSignedPdfUrl = supSignResult.signedPdfUrl;
-          lastSizeBytes = supSignResult.sizeBytes;
-        }
-        const signedBytes = await extractSignedPdfBytes(supSignResult);
-        if (signedBytes) finalUint8 = signedBytes;
+      if (supSignResult.success && supSignResult.signedPdfBase64) {
+        finalUint8 = base64ToUint8(supSignResult.signedPdfBase64);
       }
     } catch (supErr) {
       console.warn("Pass Supervisor DTR signing warning:", supErr);
     }
   }
 
+  const safeName = (config.employeeName || empSignerName || "PERSONNEL")
+    .trim()
+    .replace(/\.p12$/i, "")
+    .replace(/\.pfx$/i, "")
+    .replace(/[^a-zA-Z0-9]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_|_$/g, "");
+  const fileName =
+    config.pdfFileName ||
+    config.fileName ||
+    `DTR_Form48_${safeName || "PERSONNEL"}_${config.year}.pdf`;
+
   return {
     bytes: finalUint8,
     resolvedSignerName: isSupervisorAction ? supSignerName : empSignerName,
     fileName,
-    signedR2Key: lastSignedR2Key,
-    signedPdfUrl: lastSignedPdfUrl,
-    sizeBytes: lastSizeBytes ?? finalUint8.byteLength,
   };
 }
 
@@ -2554,20 +2477,10 @@ export async function signUploadedArPdfBytes(
   signatureImage?: string | null,
   p12Options?: P12SigningOptions | null,
   supervisorTitle?: string
-): Promise<{
-  bytes: Uint8Array;
-  resolvedSignerName: string;
-  signedR2Key?: string;
-  signedPdfUrl?: string;
-  sizeBytes?: number;
-}> {
+): Promise<{ bytes: Uint8Array; resolvedSignerName: string }> {
   const incoming = existingPdfBytes instanceof Uint8Array ? existingPdfBytes : new Uint8Array(existingPdfBytes);
   const pdfStr = new TextDecoder("utf-8").decode(incoming);
   const isAlreadySigned = pdfStr.includes("/ByteRange") || /\/Type\s*\/Sig\b/.test(pdfStr);
-
-  const resolvedSigImage = await resolveImageToDataUrl(signatureImage).catch(
-    () => signatureImage || undefined
-  );
 
   const pdfDoc = await safeLoadPdfDocument(incoming);
   const pages = pdfDoc.getPages();
@@ -2586,9 +2499,6 @@ export async function signUploadedArPdfBytes(
 
   let resolvedSignerName = targetSigner || "Super Admin";
   let finalUint8 = incoming;
-  let signedR2Key: string | undefined;
-  let signedPdfUrl: string | undefined;
-  let sizeBytes: number | undefined;
 
   const hasP12Credentials = Boolean(p12Options?.p12Base64 || p12Options?.profileId || p12Options?.user_Id);
 
@@ -2598,22 +2508,10 @@ export async function signUploadedArPdfBytes(
   // We NEVER draw duplicate visual stamps client-side beforehand, which would cause blurry/doubled ghost text.
   if (isAlreadySigned || hasP12Credentials) {
     if (hasP12Credentials) {
-      const useSourceR2 = Boolean(p12Options?.sourceR2Key);
-      const shouldUploadR2 = Boolean(p12Options?.uploadToR2 ?? useSourceR2);
+      const rawPdfBase64 = arrayBufferToBase64(incoming);
 
       const signResult = await dtrGeneratorApi.signPdfDocument({
-        ...(useSourceR2
-          ? { sourceR2Key: p12Options!.sourceR2Key! }
-          : { pdfBase64: arrayBufferToBase64(incoming) }),
-        ...(shouldUploadR2
-          ? {
-              uploadToR2: true,
-              targetFolder: p12Options?.targetFolder || "dtr-pdfs",
-              targetR2Key: p12Options?.targetR2Key || undefined,
-              outputFilename: p12Options?.outputFilename,
-              includeBase64: false,
-            }
-          : {}),
+        pdfBase64: rawPdfBase64,
         profileId: p12Options?.profileId,
         user_Id: p12Options?.user_Id,
         p12: p12Options?.p12Base64,
@@ -2624,24 +2522,16 @@ export async function signUploadedArPdfBytes(
         sigRect: [boxX, boxY, boxW, boxH],
         sigRects: [[boxX, boxY, boxX + boxW, boxY + boxH]],
         pageIndex: loc.pageIndex,
-        signatureR2Key: p12Options?.signatureR2Key || undefined,
-        signatureImage: p12Options?.signatureR2Key ? undefined : resolvedSigImage,
+        signatureImage,
         signerName: resolvedSignerName,
       });
 
-      const signedBytes = await extractSignedPdfBytes(signResult);
-      if (signResult.success && (signedBytes || signResult.signedR2Key)) {
-        if (signedBytes) finalUint8 = signedBytes;
+      if (signResult.success && signResult.signedPdfBase64) {
+        finalUint8 = base64ToUint8Array(signResult.signedPdfBase64);
         if (signResult.signerName) {
           resolvedSignerName = signResult.signerName;
         }
-        return {
-          bytes: finalUint8,
-          resolvedSignerName,
-          signedR2Key: signResult.signedR2Key,
-          signedPdfUrl: signResult.signedPdfUrl,
-          sizeBytes: signResult.sizeBytes ?? finalUint8.byteLength,
-        };
+        return { bytes: finalUint8, resolvedSignerName };
       }
     } else if (isAlreadySigned) {
       return { bytes: finalUint8, resolvedSignerName };
@@ -2649,16 +2539,16 @@ export async function signUploadedArPdfBytes(
   }
 
   // 1. Embed and draw signature stroke image if available
-  if (resolvedSigImage) {
+  if (signatureImage) {
     try {
-      const cleanBase64 = resolvedSigImage.replace(/^data:image\/\w+;base64,/, "");
+      const cleanBase64 = signatureImage.replace(/^data:image\/\w+;base64,/, "");
       const imgBinary = atob(cleanBase64);
       const imgBytes = new Uint8Array(imgBinary.length);
       for (let i = 0; i < imgBinary.length; i++) {
         imgBytes[i] = imgBinary.charCodeAt(i);
       }
       let embeddedImg;
-      if (resolvedSigImage.includes("image/jpeg") || resolvedSigImage.includes("image/jpg")) {
+      if (signatureImage.includes("image/jpeg") || signatureImage.includes("image/jpg")) {
         embeddedImg = await pdfDoc.embedJpg(imgBytes);
       } else {
         embeddedImg = await pdfDoc.embedPng(imgBytes);
@@ -2677,7 +2567,7 @@ export async function signUploadedArPdfBytes(
   // 2. Draw official DTR-style "Digitally signed by <Name>" typography
   try {
     const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
-    const textX = resolvedSigImage ? boxX + 50 : boxX + 4;
+    const textX = signatureImage ? boxX + 50 : boxX + 4;
 
     const isReneJaneAr =
       resolvedSignerName.toLowerCase().includes("buena") ||
@@ -2727,15 +2617,6 @@ export async function signUploadedArPdfBytes(
 
     const signResult = await dtrGeneratorApi.signPdfDocument({
       pdfBase64: rawPdfBase64,
-      ...(p12Options.uploadToR2
-        ? {
-            uploadToR2: true,
-            targetFolder: p12Options.targetFolder || "dtr-pdfs",
-            targetR2Key: p12Options.targetR2Key || undefined,
-            outputFilename: p12Options.outputFilename,
-            includeBase64: false,
-          }
-        : {}),
       profileId: p12Options.profileId,
       user_Id: p12Options.user_Id,
       p12: p12Options.p12Base64,
@@ -2749,25 +2630,20 @@ export async function signUploadedArPdfBytes(
       skipVisualText: true,
     });
 
-    const signedBytes = await extractSignedPdfBytes(signResult);
-    if (signResult.success && (signedBytes || signResult.signedR2Key)) {
-      if (signedBytes) finalUint8 = signedBytes;
+    if (signResult.success && signResult.signedPdfBase64) {
+      const signedBinary = atob(signResult.signedPdfBase64);
+      const signedBytes = new Uint8Array(signedBinary.length);
+      for (let i = 0; i < signedBinary.length; i++) {
+        signedBytes[i] = signedBinary.charCodeAt(i);
+      }
+      finalUint8 = signedBytes;
       if (signResult.signerName) {
         resolvedSignerName = signResult.signerName;
       }
-      signedR2Key = signResult.signedR2Key;
-      signedPdfUrl = signResult.signedPdfUrl;
-      sizeBytes = signResult.sizeBytes;
     }
   }
 
-  return {
-    bytes: finalUint8,
-    resolvedSignerName,
-    signedR2Key,
-    signedPdfUrl,
-    sizeBytes: sizeBytes ?? finalUint8.byteLength,
-  };
+  return { bytes: finalUint8, resolvedSignerName };
 }
 
 /**
@@ -4694,22 +4570,11 @@ export async function signUploadedPersonnelPdfBytes(
     preloadedImageBytes?: Uint8Array | null;
     preloadedImageType?: "png" | "jpg" | null;
   }
-): Promise<{
-  bytes: Uint8Array;
-  resolvedSignerName: string;
-  signatureCoordinates: any;
-  signedR2Key?: string;
-  signedPdfUrl?: string;
-  sizeBytes?: number;
-}> {
+): Promise<{ bytes: Uint8Array; resolvedSignerName: string; signatureCoordinates: any }> {
   const incomingBytes =
     existingPdfBytes instanceof Uint8Array
       ? existingPdfBytes
       : new Uint8Array(existingPdfBytes);
-
-  const resolvedSigImage = await resolveImageToDataUrl(signatureImage).catch(
-    () => signatureImage || undefined
-  );
 
   // Check if PDF is already cryptographically signed across the entire document
   const pdfStr = new TextDecoder("utf-8").decode(incomingBytes);
@@ -4799,8 +4664,7 @@ export async function signUploadedPersonnelPdfBytes(
       signerRole: "supervisor" as const,
     };
 
-    const useSourceR2 = Boolean(effectiveP12.sourceR2Key);
-    const shouldUploadR2 = Boolean(effectiveP12.uploadToR2 ?? useSourceR2);
+    const rawPdfBase64 = arrayBufferToBase64(incomingBytes);
     const reason = isCounter
       ? "Official Counter-Signature - DICT Region V Signing Workspace"
       : "Official Digital Signature - DICT Region V Signing Workspace";
@@ -4811,18 +4675,7 @@ export async function signUploadedPersonnelPdfBytes(
       : undefined;
 
     const signResult = await dtrGeneratorApi.signPdfDocument({
-      ...(useSourceR2
-        ? { sourceR2Key: effectiveP12.sourceR2Key! }
-        : { pdfBase64: arrayBufferToBase64(incomingBytes) }),
-      ...(shouldUploadR2
-        ? {
-            uploadToR2: true,
-            targetFolder: effectiveP12.targetFolder || "signing-workspace",
-            targetR2Key: effectiveP12.targetR2Key || undefined,
-            outputFilename: effectiveP12.outputFilename,
-            includeBase64: false,
-          }
-        : {}),
+      pdfBase64: rawPdfBase64,
       profileId: effectiveP12.profileId,
       user_Id: effectiveP12.user_Id,
       p12: effectiveP12.p12Base64,
@@ -4834,16 +4687,14 @@ export async function signUploadedPersonnelPdfBytes(
       sigRect: [boxX, boxY, boxW, boxH],
       sigRects: (loc as any).sigRects && (loc as any).sigRects.length > 0 ? (loc as any).sigRects : [[boxX, boxY, boxX + boxW, boxY + boxH]],
       pageIndex: loc.pageIndex,
-      signatureR2Key: effectiveP12.signatureR2Key || undefined,
-      signatureImage: effectiveP12.signatureR2Key ? undefined : resolvedSigImage,
+      signatureImage,
       signerName: resolvedSignerName,
       isCounterSign: isCounter,
       counterSignPosition: loc.appliedPosition || options?.counterSignPosition,
     });
 
-    const signedBytes = await extractSignedPdfBytes(signResult);
-    if (signResult.success && (signedBytes || signResult.signedR2Key)) {
-      if (signedBytes) finalUint8 = signedBytes;
+    if (signResult.success && signResult.signedPdfBase64) {
+      finalUint8 = base64ToUint8Array(signResult.signedPdfBase64);
       if (signResult.signerName && !options?.signerName && !p12Options?.signerName) {
         resolvedSignerName = signResult.signerName;
       }
@@ -4851,14 +4702,7 @@ export async function signUploadedPersonnelPdfBytes(
       throw new Error(signResult.error || "Failed to append cryptographic digital signature revision");
     }
 
-    return {
-      bytes: finalUint8,
-      resolvedSignerName,
-      signatureCoordinates: loc,
-      signedR2Key: signResult.signedR2Key,
-      signedPdfUrl: signResult.signedPdfUrl,
-      sizeBytes: signResult.sizeBytes ?? finalUint8.byteLength,
-    };
+    return { bytes: finalUint8, resolvedSignerName, signatureCoordinates: loc };
   }
 
   // ── First Signature Mode for Unsigned Documents (Pure Visual Stamp without P12) ──
@@ -4868,10 +4712,10 @@ export async function signUploadedPersonnelPdfBytes(
 
   let imgBytes: Uint8Array | null = options?.preloadedImageBytes || null;
   let isJpg = options?.preloadedImageType === "jpg";
-  if (!imgBytes && resolvedSigImage) {
+  if (!imgBytes && signatureImage) {
     try {
-      imgBytes = base64ToUint8Array(resolvedSigImage);
-      isJpg = resolvedSigImage.includes("image/jpeg") || resolvedSigImage.includes("image/jpg");
+      imgBytes = base64ToUint8Array(signatureImage);
+      isJpg = signatureImage.includes("image/jpeg") || signatureImage.includes("image/jpg");
     } catch (e) {
       console.warn("Could not decode signature image:", e);
     }

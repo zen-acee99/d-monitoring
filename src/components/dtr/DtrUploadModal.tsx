@@ -16,12 +16,12 @@ import {
   ProvincialTab,
   PROVINCIAL_TABS,
   DtrStorageItem,
-  saveDtrRecord,
+  addDtrRecord,
   syncDtrStorageWithBackend
 } from "@/data/dtrStorage";
 import { MONTH_NAMES, createEmptyDtrRows, autoFillWeekendsAndHolidays } from "@/utils/dtrUtils";
 import { getCurrentUser } from "@/services/authStore";
-import { uploadFileToR2 } from "@/services/r2Client";
+import { dtrStorageApi } from "@/services/api";
 
 interface DtrUploadModalProps {
   isOpen: boolean;
@@ -53,6 +53,7 @@ export function DtrUploadModal({
     setPdfFile(null);
     setPdfFileName("");
     setPdfFileSize("");
+    setPdfDataUrl(undefined);
   }, [defaultDocType, defaultModule, defaultProvince, isOpen]);
 
   const [employeeName, setEmployeeName] = useState("");
@@ -75,6 +76,7 @@ export function DtrUploadModal({
   const [pdfFile, setPdfFile] = useState<File | null>(null);
   const [pdfFileName, setPdfFileName] = useState("");
   const [pdfFileSize, setPdfFileSize] = useState("");
+  const [pdfDataUrl, setPdfDataUrl] = useState<string | undefined>(undefined);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -104,24 +106,50 @@ export function DtrUploadModal({
     setSectionDivision(`${newProv} Provincial Operations`);
   };
 
+  const readFileAsDataUrl = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (event) => resolve(event.target?.result as string);
+      reader.onerror = (err) => reject(err);
+      reader.readAsDataURL(file);
+    });
+  };
+
   // Handle File Input
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
+      if (file.type !== "application/pdf" && !file.name.endsWith(".pdf")) {
         setErrorMsg("Please upload a valid PDF document (.pdf).");
         return;
       }
       setErrorMsg(null);
       setPdfFile(file);
       setPdfFileName(file.name);
-      const sizeKb = Math.max(1, Math.round(file.size / 1024));
+      const sizeKb = Math.round(file.size / 1024);
       setPdfFileSize(`${sizeKb} KB`);
+
+      // Read file as Data URL for previewing and storage
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        setPdfDataUrl(event.target?.result as string);
+      };
+      reader.readAsDataURL(file);
     }
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    let currentDataUrl = pdfDataUrl;
+    if (!currentDataUrl && pdfFile) {
+      try {
+        currentDataUrl = await readFileAsDataUrl(pdfFile);
+        setPdfDataUrl(currentDataUrl);
+      } catch (err) {
+        console.error("Error reading file:", err);
+      }
+    }
 
     setIsSaving(true);
     setErrorMsg(null);
@@ -129,7 +157,7 @@ export function DtrUploadModal({
     try {
       // Handling AR (Accomplishment Report) Quick Upload
       if (docType === "AR") {
-        if (!pdfFile) {
+        if (!pdfFile && !currentDataUrl) {
           setErrorMsg("Please attach an Accomplishment Report (AR) PDF file before saving.");
           setIsSaving(false);
           return;
@@ -143,10 +171,10 @@ export function DtrUploadModal({
 
         const safeEmployeeName = (currentUser?.name || employeeName || "PERSONNEL").trim().toUpperCase();
         const generatedFileName =
-          pdfFile.name ||
+          pdfFile?.name ||
           pdfFileName ||
           `AR_${safeEmployeeName.replace(/[^a-zA-Z0-9]/g, "_")}_${MONTH_NAMES[currentMonth]}_${currentYear}.pdf`;
-        const generatedFileSize = pdfFileSize || `${Math.max(1, Math.round(pdfFile.size / 1024))} KB`;
+        const generatedFileSize = pdfFileSize || "320 KB";
 
         const targetProvince = module === "PROVINCIAL" ? (province || defaultProvince) : undefined;
         const targetSection = module === "PROVINCIAL" ? `${targetProvince} Provincial Operations` : `${module} Division`;
@@ -156,16 +184,7 @@ export function DtrUploadModal({
         const emptyRows = createEmptyDtrRows();
         const populatedRows = autoFillWeekendsAndHolidays(emptyRows, currentMonth, currentYear, "full");
 
-        const recordId = `AR-${module}-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-        const put = await uploadFileToR2(pdfFile, {
-          folder: "dtr-pdfs",
-          filename: generatedFileName,
-          contentType: "application/pdf",
-          entityId: recordId,
-        });
-
-        const savedRecord = await saveDtrRecord({
-          id: recordId,
+        const newRecord = addDtrRecord({
           docType: "AR",
           userId: currentUser?.id ? String(currentUser.id) : undefined,
           employeeName: safeEmployeeName,
@@ -188,27 +207,19 @@ export function DtrUploadModal({
           undertimeHours: 0,
           undertimeMinutes: 0,
           status: "Submitted",
-          submittedDate: new Date().toLocaleString("en-US", {
-            month: "short",
-            day: "2-digit",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-          }),
           pdfFileName: generatedFileName,
           pdfFileSize: generatedFileSize,
-          pdfR2Key: put.key,
-          pdfR2Url: put.publicUrl,
-          storageProvider: "r2",
+          pdfDataUrl: currentDataUrl,
           rows: populatedRows,
           remarks: "Accomplishment Report submission",
         });
 
+        // Ensure database write completes
+        await dtrStorageApi.saveRecord(newRecord);
         await syncDtrStorageWithBackend();
 
         if (onRecordSaved) {
-          onRecordSaved(savedRecord);
+          onRecordSaved(newRecord);
         }
 
         onClose();
@@ -257,24 +268,9 @@ export function DtrUploadModal({
         pdfFile?.name ||
         pdfFileName ||
         `DTR_${safeEmployeeName.replace(/[^a-zA-Z0-9]/g, "_")}_${MONTH_NAMES[month]}_${year}.pdf`;
-      const generatedFileSize = pdfFileSize || (pdfFile ? `${Math.max(1, Math.round(pdfFile.size / 1024))} KB` : "320 KB");
+      const generatedFileSize = pdfFileSize || "320 KB";
 
-      const recordId = `DTR-${module}-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-      let pdfR2Key: string | undefined;
-      let pdfR2Url: string | null | undefined;
-      if (pdfFile) {
-        const put = await uploadFileToR2(pdfFile, {
-          folder: "dtr-pdfs",
-          filename: generatedFileName,
-          contentType: "application/pdf",
-          entityId: recordId,
-        });
-        pdfR2Key = put.key;
-        pdfR2Url = put.publicUrl;
-      }
-
-      const savedRecord = await saveDtrRecord({
-        id: recordId,
+      const newRecord = addDtrRecord({
         docType: "DTR",
         userId: currentUser?.id ? String(currentUser.id) : undefined,
         employeeName: safeEmployeeName,
@@ -297,25 +293,19 @@ export function DtrUploadModal({
         undertimeHours: 0,
         undertimeMinutes: 0,
         status,
-        submittedDate: new Date().toLocaleString("en-US", {
-          month: "short",
-          day: "2-digit",
-          year: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-        }),
         pdfFileName: generatedFileName,
         pdfFileSize: generatedFileSize,
-        ...(pdfR2Key ? { pdfR2Key, pdfR2Url, storageProvider: "r2" as const } : {}),
+        pdfDataUrl: currentDataUrl,
         rows: populatedRows,
         remarks: remarks.trim()
       });
 
+      // Ensure database write completes
+      await dtrStorageApi.saveRecord(newRecord);
       await syncDtrStorageWithBackend();
 
       if (onRecordSaved) {
-        onRecordSaved(savedRecord);
+        onRecordSaved(newRecord);
       }
 
       onClose();
