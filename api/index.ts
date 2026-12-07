@@ -68,6 +68,9 @@ function isAllowedCorsOrigin(origin?: string): boolean {
   if (/^https?:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.vercel\.app$/i.test(trimmed)) {
     return true;
   }
+  if (/^https?:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(workers|pages)\.dev$/i.test(trimmed)) {
+    return true;
+  }
   const extraOrigins = (process.env.CORS_ALLOWED_ORIGINS || "")
     .split(",")
     .map((o) => o.trim().replace(/\/+$/, ""))
