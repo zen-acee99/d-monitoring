@@ -301,6 +301,42 @@ export const DEFAULT_MODULES = [
   },
 ];
 
+async function ensureColumnExists(
+  tableName: string,
+  columnName: string,
+  columnDefinition: string
+): Promise<void> {
+  if (!/^[a-zA-Z0-9_]+$/.test(tableName) || !/^[a-zA-Z0-9_]+$/.test(columnName)) {
+    throw new Error(`Invalid SQLite identifier: ${tableName}.${columnName}`);
+  }
+  const tableInfo = await db.execute(`PRAGMA table_info("${tableName}")`);
+  const exists = tableInfo.rows.some(
+    (row: any) => String(row.name || "").toLowerCase() === columnName.toLowerCase()
+  );
+  if (exists) return;
+
+  try {
+    await db.execute(`ALTER TABLE "${tableName}" ADD COLUMN "${columnName}" ${columnDefinition};`);
+  } catch (err: any) {
+    const msg = String(err?.message || "").toLowerCase();
+    if (!msg.includes("duplicate column")) {
+      throw err;
+    }
+  }
+}
+
+async function ensureIndexExists(sql: string): Promise<void> {
+  try {
+    await db.execute(sql);
+  } catch (err: any) {
+    const msg = String(err?.message || err || "").toLowerCase();
+    if (!msg.includes("no such column")) {
+      console.warn("[schema] ensureIndexExists warning:", err?.message || err);
+    }
+    // Legacy table variants may lack an older non-R2 column; do not abort subsequent indexes.
+  }
+}
+
 export async function initDatabase() {
   console.log("Initializing Turso / libSQL Database...");
 
@@ -506,10 +542,19 @@ export async function initDatabase() {
       p12_filesize INTEGER,
       p12_password TEXT,
       image_digiSigned TEXT,
+      p12_r2_key TEXT,
+      signature_r2_key TEXT,
+      storage_provider TEXT DEFAULT 'turso',
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
   `);
+  await ensureColumnExists("dtr_generator", "p12_r2_key", "TEXT");
+  await ensureColumnExists("dtr_generator", "signature_r2_key", "TEXT");
+  await ensureColumnExists("dtr_generator", "storage_provider", "TEXT DEFAULT 'turso'");
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_dtr_generator_user_id ON dtr_generator(user_Id);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_dtr_generator_p12_r2_key ON dtr_generator(p12_r2_key);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_dtr_generator_storage_provider ON dtr_generator(storage_provider);`);
 
   // 3a. Create dtr_user_setup table (for saving user's default/preset DTR personnel configuration)
   await db.execute(`
@@ -568,6 +613,12 @@ export async function initDatabase() {
       supervisor_has_p12 INTEGER DEFAULT 0,
       rows_json TEXT,
       remarks TEXT,
+      pdf_r2_key TEXT,
+      pdf_r2_url TEXT,
+      signature_r2_key TEXT,
+      employee_signature_r2_key TEXT,
+      supervisor_signature_r2_key TEXT,
+      storage_provider TEXT DEFAULT 'turso',
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
@@ -603,6 +654,16 @@ export async function initDatabase() {
   try {
     await db.execute(`ALTER TABLE dtr_storage ADD COLUMN otc_password TEXT;`);
   } catch {}
+  await ensureColumnExists("dtr_storage", "pdf_r2_key", "TEXT");
+  await ensureColumnExists("dtr_storage", "pdf_r2_url", "TEXT");
+  await ensureColumnExists("dtr_storage", "signature_r2_key", "TEXT");
+  await ensureColumnExists("dtr_storage", "employee_signature_r2_key", "TEXT");
+  await ensureColumnExists("dtr_storage", "supervisor_signature_r2_key", "TEXT");
+  await ensureColumnExists("dtr_storage", "storage_provider", "TEXT DEFAULT 'turso'");
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_dtr_storage_module_status ON dtr_storage(module, status);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_dtr_storage_user_id ON dtr_storage(user_id);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_dtr_storage_pdf_r2_key ON dtr_storage(pdf_r2_key);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_dtr_storage_storage_provider ON dtr_storage(storage_provider);`);
   try {
     await db.execute(`ALTER TABLE dtr_user_setup ADD COLUMN otc_username TEXT;`);
   } catch {}
@@ -685,15 +746,23 @@ export async function initDatabase() {
       notes TEXT,
       has_p12 INTEGER DEFAULT 0,
       signature_image TEXT,
+      pdf_r2_key TEXT,
+      pdf_r2_url TEXT,
+      signature_r2_key TEXT,
+      storage_provider TEXT DEFAULT 'turso',
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
   `);
-  try {
-    await db.execute(`CREATE INDEX IF NOT EXISTS idx_sw_docs_status ON signing_workspace_documents(status);`);
-    await db.execute(`CREATE INDEX IF NOT EXISTS idx_sw_docs_uploaded_at ON signing_workspace_documents(uploaded_at);`);
-    await db.execute(`CREATE INDEX IF NOT EXISTS idx_sw_docs_target ON signing_workspace_documents(target_personnel);`);
-  } catch {}
+  await ensureColumnExists("signing_workspace_documents", "pdf_r2_key", "TEXT");
+  await ensureColumnExists("signing_workspace_documents", "pdf_r2_url", "TEXT");
+  await ensureColumnExists("signing_workspace_documents", "signature_r2_key", "TEXT");
+  await ensureColumnExists("signing_workspace_documents", "storage_provider", "TEXT DEFAULT 'turso'");
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_sw_docs_status ON signing_workspace_documents(status);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_sw_docs_uploaded_at ON signing_workspace_documents(uploaded_at);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_sw_docs_target ON signing_workspace_documents(target_personnel);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_sw_docs_pdf_r2_key ON signing_workspace_documents(pdf_r2_key);`);
+  await ensureIndexExists(`CREATE INDEX IF NOT EXISTS idx_sw_docs_storage_provider ON signing_workspace_documents(storage_provider);`);
 
   // 3e. Create dedicated user_presence table (for live online/offline tracking)
   await db.execute(`

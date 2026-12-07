@@ -14,6 +14,7 @@ import { modulesRouter } from "../server/routes/modules.js";
 import { usersRouter } from "../server/routes/users.js";
 import { omadaRouter } from "../server/routes/omada.js";
 import { signingWorkspaceRouter } from "../server/routes/signingWorkspace.js";
+import { r2StorageRouter } from "../server/routes/r2Storage.js";
 
 dotenv.config();
 
@@ -21,8 +22,29 @@ const app = express();
 
 app.disable("x-powered-by");
 
+function getR2CspOrigins(): string {
+  const origins = new Set<string>([
+    "https://*.r2.dev",
+    "https://*.r2.cloudflarestorage.com",
+  ]);
+  for (const rawUrl of [process.env.R2_PUBLIC_URL, process.env.R2_ENDPOINT]) {
+    const trimmed = (rawUrl || "").trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.origin !== "null") {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore invalid URL values
+    }
+  }
+  return Array.from(origins).join(" ");
+}
+
 // Security headers middleware
 app.use((_req, res, next) => {
+  const r2CspOrigins = getR2CspOrigins();
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "SAMEORIGIN");
   res.setHeader("X-XSS-Protection", "1; mode=block");
@@ -31,7 +53,7 @@ app.use((_req, res, next) => {
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://accounts.google.com https://apis.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss: ws:; frame-src 'self' blob: data: https://accounts.google.com https://*.firebaseapp.com; object-src 'self' blob: data:; child-src 'self' blob: data:; frame-ancestors 'self';"
+    `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://accounts.google.com https://apis.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: ${r2CspOrigins} https:; font-src 'self' data: ${r2CspOrigins} https:; connect-src 'self' ${r2CspOrigins} https: wss: ws:; frame-src 'self' blob: data: https://accounts.google.com https://*.firebaseapp.com ${r2CspOrigins}; object-src 'self' blob: data: ${r2CspOrigins}; child-src 'self' blob: data: ${r2CspOrigins}; frame-ancestors 'self';`
   );
   next();
 });
@@ -251,6 +273,7 @@ apiRouter.use("/dtr/storage", dtrStorageRouter);
 apiRouter.use("/signing-workspace", signingWorkspaceRouter);
 apiRouter.use("/modules", modulesRouter);
 apiRouter.use("/omada", omadaRouter);
+apiRouter.use("/storage", r2StorageRouter);
 apiRouter.use("/", projectsRouter);
 
 app.use("/api", apiRouter);

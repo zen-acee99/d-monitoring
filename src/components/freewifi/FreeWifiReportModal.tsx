@@ -29,6 +29,7 @@ import {
   Cable,
   Satellite
 } from "lucide-react";
+import { resolveStaticAssetUrl } from "@/services/r2Client";
 import {
   FreeWifiSite,
   SITE_TYPE_CONFIG,
@@ -598,7 +599,7 @@ export function FreeWifiReportModal({
               <div className="border-b-2 border-[#0F172A] pb-4 flex items-center justify-between gap-4 bg-white">
                 <div className="flex items-center gap-3.5">
                   <img
-                    src="/dict-logo.png"
+                    src={resolveStaticAssetUrl("/dict-logo.png")}
                     alt="DICT Logo"
                     className="w-14 h-14 object-contain shrink-0"
                   />
@@ -622,7 +623,7 @@ export function FreeWifiReportModal({
                     <div className="text-[9px] text-blue-800 font-semibold mt-0.5 tracking-wider font-mono">REF: DICT-R5-FW4A-OPS</div>
                   </div>
                   <img
-                    src="/bagong-pilipinas-logo.png"
+                    src={resolveStaticAssetUrl("/bagong-pilipinas-logo.png")}
                     alt="Bagong Pilipinas Logo"
                     className="w-13 h-13 object-contain shrink-0"
                   />

@@ -38,6 +38,7 @@ import {
   saveDtrStorage,
   deleteDtrRecord,
   updateDtrRecord,
+  updateDtrRecordAsync,
   syncDtrStorageWithBackend,
   getCachedPdfDataUrl,
   setCachedPdfDataUrl
@@ -47,6 +48,7 @@ import { DtrUploadModal } from "./DtrUploadModal";
 import { exportDtrToExcel, calculateDtrMetrics } from "@/utils/dtrUtils";
 import { getSignedDtrVectorPdfBytes, downloadDtrVectorPdf, signUploadedArPdfBytes, matchNames } from "@/utils/dtrVectorPdf";
 import { dtrGeneratorApi, dtrStorageApi, DtrGeneratorSignatureRecord, dtrScheduleSettingsApi, DtrWorkScheduleSetting, administrationApi } from "@/services/api";
+import { fetchR2PdfBytes, getR2StorageStatus, resolveImageToDataUrl, R2StorageClientError, uploadBlobToR2 } from "@/services/r2Client";
 import { getCurrentUser, AUTH_EVENT } from "@/services/authStore";
 import { UserRecord, normalizeUserAssignment } from "@/data/userStore";
 import { subscribeToDtrRealtime, broadcastLocalDtrEvent } from "@/services/dtrRealtime";
@@ -653,8 +655,13 @@ export function DtrStorageView({
   }, [resolvedCurrentUser, module, province, assignedSignerInfo]);
 
   // Check user's signing assets requirements - strictly based on user's actual uploaded profile assets
-  const hasP12Cert = Boolean(userSigProfile?.hasP12 || userSigProfile?.p12);
-  const hasDigiSignedImg = Boolean(userSigProfile?.hasImageDigiSigned || userSigProfile?.image_digiSigned);
+  const hasP12Cert = Boolean(userSigProfile?.hasP12 || userSigProfile?.p12 || userSigProfile?.p12R2Key);
+  const hasDigiSignedImg = Boolean(
+    userSigProfile?.hasImageDigiSigned ||
+      userSigProfile?.signatureUrl ||
+      userSigProfile?.signatureR2Key ||
+      userSigProfile?.image_digiSigned
+  );
   const isSigningAssetsReady = hasP12Cert && hasDigiSignedImg;
 
   // Compute disabled tooltip explanation
@@ -806,45 +813,72 @@ export function DtrStorageView({
   const handleDownloadRecord = async (item: DtrStorageItem) => {
     setDownloadingId(item.id);
     try {
-    const isAR = item.docType === "AR" || (item.pdfFileName && item.pdfFileName.startsWith("AR_"));
-    if (isAR) {
-      let dataUrl = item.pdfDataUrl || getCachedPdfDataUrl(item.id);
-      if (!dataUrl) {
-        try {
-          const full = await dtrStorageApi.getRecord(item.id);
-          if (full && full.pdfDataUrl) {
-            dataUrl = full.pdfDataUrl;
-            setCachedPdfDataUrl(item.id, full.pdfDataUrl);
-          }
-        } catch {}
-      }
+      const isAR = item.docType === "AR" || (item.pdfFileName && item.pdfFileName.startsWith("AR_"));
+      const isSupervisor = item.status === "Verified" || item.status === "Approved";
 
-      if (dataUrl && dataUrl.startsWith("data:application/pdf;base64,")) {
-        const base64 = dataUrl.split(",")[1];
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
+      if (isAR || (isSupervisor && (item.pdfUrl || item.pdfR2Key))) {
+        let targetUrl = item.pdfUrl || undefined;
+        let targetKey = item.pdfR2Key || undefined;
+        let dataUrl = item.pdfDataUrl || getCachedPdfDataUrl(item.id);
+
+        if (!targetUrl && !dataUrl) {
+          try {
+            const full = await dtrStorageApi.getRecord(item.id);
+            if (full) {
+              targetUrl = full.pdfUrl || undefined;
+              targetKey = full.pdfR2Key || targetKey;
+              if (full.pdfDataUrl) {
+                dataUrl = full.pdfDataUrl;
+                setCachedPdfDataUrl(item.id, full.pdfDataUrl);
+              }
+            }
+          } catch {}
         }
-        const blob = new Blob([bytes], { type: "application/pdf" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = item.pdfFileName || (isAR ? `AR_${item.employeeName}_${item.year}.pdf` : `DTR_${item.employeeName}_${item.year}.pdf`);
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        showNotification(`✓ Downloaded ${item.pdfFileName || "signed Accomplishment Report"}`);
-        return;
+
+        if (targetUrl || targetKey) {
+          const bytes = await fetchR2PdfBytes(targetUrl, targetKey);
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          const blob = new Blob([copy.buffer], { type: "application/pdf" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download =
+            item.pdfFileName ||
+            (isAR ? `AR_${item.employeeName}_${item.year}.pdf` : `DTR_${item.employeeName}_${item.year}.pdf`);
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          showNotification(`✓ Downloaded ${item.pdfFileName || "signed PDF"}`);
+          return;
+        }
+
+        if (isAR && dataUrl && dataUrl.startsWith("data:application/pdf;base64,")) {
+          const base64 = dataUrl.split(",")[1];
+          const binary = atob(base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          const blob = new Blob([bytes], { type: "application/pdf" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = item.pdfFileName || `AR_${item.employeeName}_${item.year}.pdf`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          showNotification(`✓ Downloaded ${item.pdfFileName || "signed Accomplishment Report"}`);
+          return;
+        }
       }
-    }
 
       const supervisorName = (item.supervisorName || "RENE JANE R. BUENA").trim();
       const supervisorTitle = (item.supervisorTitle || (item.province ? `Provincial Officer - ${item.province}` : "Provincial Officer")).trim();
       const signerName = (item.signerName || supervisorName).trim();
 
-      const isSupervisor = item.status === "Verified" || item.status === "Approved";
       let p12Options: any = null;
 
       let empProf: any = null;
@@ -865,15 +899,12 @@ export function DtrStorageView({
       if (isSupervisor) {
         try {
           const allProfs = await dtrGeneratorApi.getRecords();
-          // Priority 1: Match signerName (who actually verified/signed it, e.g. "Malto Ace Mata")
           if (item.signerName) {
             supProf = allProfs.find((p) => matchNames(p.Name, item.signerName) && (p.hasP12 || p.p12));
           }
-          // Priority 2: Match supervisorName (e.g. "Norly A. Tabo")
           if (!supProf && supervisorName) {
             supProf = allProfs.find((p) => matchNames(p.Name, supervisorName) && (p.hasP12 || p.p12));
           }
-          // Priority 3: Current user ONLY if they have p12, are not the employee, AND match the document's signer/supervisor
           if (
             !supProf &&
             userSigProfile &&
@@ -907,6 +938,16 @@ export function DtrStorageView({
       }
 
       const effectiveSignerName = isSupervisor ? (supProf?.Name || signerName) : (item.employeeSignerName || item.employeeName);
+      const rawEmpSig = item.employeeSignatureUrl || item.employeeSignatureImage || item.signatureUrl || item.signatureImage;
+      const rawSupSig =
+        item.supervisorSignatureUrl ||
+        item.supervisorSignatureImage ||
+        (item.status !== "Submitted" ? (supProf?.signatureUrl || supProf?.image_digiSigned || item.signatureUrl || item.signatureImage) : undefined);
+
+      const [resolvedEmpSig, resolvedSupSig] = await Promise.all([
+        resolveImageToDataUrl(rawEmpSig).catch(() => rawEmpSig),
+        resolveImageToDataUrl(rawSupSig).catch(() => rawSupSig),
+      ]);
 
       await downloadDtrVectorPdf(
         {
@@ -920,17 +961,17 @@ export function DtrStorageView({
           year: item.year,
           scope: item.scope,
           status: item.status,
-          employeeSignatureImage: item.employeeSignatureImage || item.signatureImage,
+          employeeSignatureImage: resolvedEmpSig,
           employeeHasP12: item.employeeHasP12 ?? item.hasP12,
           employeeSignerName: item.employeeSignerName || item.employeeName,
-          supervisorSignatureImage: item.supervisorSignatureImage || (item.status !== "Submitted" ? supProf?.image_digiSigned : undefined),
+          supervisorSignatureImage: resolvedSupSig,
           supervisorHasP12: Boolean((item.supervisorHasP12 || supProf) && (item.status === "Verified" || item.status === "Approved")),
           signerName: effectiveSignerName,
           fileName: item.pdfFileName,
           pdfFileName: item.pdfFileName,
         } as any,
         item.rows,
-        isSupervisor ? (item.supervisorSignatureImage || (item.status !== "Submitted" ? (supProf?.image_digiSigned || item.signatureImage) : undefined)) : (item.employeeSignatureImage || item.signatureImage),
+        isSupervisor ? resolvedSupSig : resolvedEmpSig,
         Boolean(isSupervisor ? (item.supervisorHasP12 || supProf?.hasP12) : (item.employeeHasP12 && Boolean(p12Options))),
         p12Options
       );
@@ -944,52 +985,91 @@ export function DtrStorageView({
     }
   };
 
-  // Helper to digitally sign a single record (DTR or AR)
+  // Helper to digitally sign a single record (DTR or AR) directly via R2
   const signSingleItem = async (
     item: DtrStorageItem,
     supervisorName: string,
     supervisorTitle: string,
     signerName: string,
     p12Options: any
-  ): Promise<{ pdfDataUrl: string; resolvedSignerName: string }> => {
+  ): Promise<{
+    pdfR2Key: string;
+    pdfUrl?: string;
+    pdfFileSize?: string;
+    resolvedSignerName: string;
+  }> => {
+    const r2Status = await getR2StorageStatus();
+    if (!r2Status.configured) {
+      throw new R2StorageClientError(
+        r2Status.missingVars.length > 0
+          ? `Cloudflare R2 storage is not configured (missing: ${r2Status.missingVars.join(", ")})`
+          : "Cloudflare R2 storage is not configured",
+        503,
+        r2Status.missingVars
+      );
+    }
+
     const isAR = item.docType === "AR" || (item.pdfFileName && item.pdfFileName.startsWith("AR_"));
+    const userSigUrl = userSigProfile?.signatureUrl || userSigProfile?.image_digiSigned;
 
     if (isAR) {
+      let sourceR2Key = item.pdfR2Key || undefined;
+      let pdfUrl = item.pdfUrl || undefined;
       let arDataUrl = item.pdfDataUrl || getCachedPdfDataUrl(item.id);
-      if (!arDataUrl) {
+
+      if (!sourceR2Key && !pdfUrl && !arDataUrl) {
         try {
           const full = await dtrStorageApi.getRecord(item.id);
-          if (full && full.pdfDataUrl) {
-            arDataUrl = full.pdfDataUrl;
-            setCachedPdfDataUrl(item.id, full.pdfDataUrl);
+          if (full) {
+            sourceR2Key = full.pdfR2Key || undefined;
+            pdfUrl = full.pdfUrl || undefined;
+            if (full.pdfDataUrl) {
+              arDataUrl = full.pdfDataUrl;
+              setCachedPdfDataUrl(item.id, full.pdfDataUrl);
+            }
           }
         } catch {}
       }
 
-      if (arDataUrl) {
-        const cleanBase64 = arDataUrl.replace(/^data:application\/pdf;base64,/, "");
-        const binary = atob(cleanBase64);
-        const pdfBytes = new Uint8Array(binary.length);
-        for (let b = 0; b < binary.length; b++) {
-          pdfBytes[b] = binary.charCodeAt(b);
-        }
+      if (sourceR2Key || pdfUrl || arDataUrl) {
+        const pdfBytes = await fetchR2PdfBytes(pdfUrl || arDataUrl, sourceR2Key);
 
-        const { bytes, resolvedSignerName } = await signUploadedArPdfBytes(
+        const signedRes = await signUploadedArPdfBytes(
           pdfBytes,
           signerName,
-          userSigProfile?.image_digiSigned || item.supervisorSignatureImage,
-          p12Options,
+          userSigUrl || item.supervisorSignatureUrl || item.supervisorSignatureImage,
+          {
+            ...p12Options,
+            sourceR2Key: sourceR2Key || undefined,
+            signatureR2Key: userSigProfile?.signatureR2Key || undefined,
+            uploadToR2: true,
+            targetFolder: "dtr-pdfs",
+            outputFilename: item.pdfFileName,
+          },
           supervisorTitle
         );
 
-        let outBinary = "";
-        const len = bytes.byteLength;
-        for (let j = 0; j < len; j++) {
-          outBinary += String.fromCharCode(bytes[j]);
+        let finalKey = signedRes.signedR2Key;
+        const finalUrl = signedRes.signedPdfUrl;
+        let finalSizeBytes = signedRes.sizeBytes ?? signedRes.bytes.byteLength;
+
+        if (!finalKey) {
+          const put = await uploadBlobToR2(signedRes.bytes, {
+            folder: "dtr-pdfs",
+            filename: item.pdfFileName || `${item.id}.pdf`,
+            contentType: "application/pdf",
+            entityId: item.id,
+          });
+          finalKey = put.key;
+          finalSizeBytes = put.sizeBytes;
         }
-        const signedPdfDataUrl = `data:application/pdf;base64,${btoa(outBinary)}`;
-        setCachedPdfDataUrl(item.id, signedPdfDataUrl);
-        return { pdfDataUrl: signedPdfDataUrl, resolvedSignerName: resolvedSignerName || signerName };
+
+        return {
+          pdfR2Key: finalKey,
+          pdfUrl: finalUrl,
+          pdfFileSize: `${Math.max(1, Math.round(finalSizeBytes / 1024))} KB`,
+          resolvedSignerName: signedRes.resolvedSignerName || signerName,
+        };
       }
     }
 
@@ -1017,8 +1097,8 @@ export function DtrStorageView({
       } catch {}
     }
 
-    // Standard DTR document signing
-    const { bytes, resolvedSignerName } = await getSignedDtrVectorPdfBytes(
+    // Standard DTR document signing -> write directly to R2
+    const signedRes = await getSignedDtrVectorPdfBytes(
       {
         employeeName: item.employeeName,
         supervisorName,
@@ -1030,32 +1110,52 @@ export function DtrStorageView({
         year: item.year,
         scope: item.scope,
         status: "Verified",
-        employeeSignatureImage: item.employeeSignatureImage || item.signatureImage,
+        employeeSignatureImage:
+          item.employeeSignatureUrl || item.employeeSignatureImage || item.signatureUrl || item.signatureImage,
         employeeHasP12: item.employeeHasP12 ?? item.hasP12,
         employeeSignerName: item.employeeSignerName || item.employeeName,
-        supervisorSignatureImage: userSigProfile?.image_digiSigned || item.supervisorSignatureImage,
+        supervisorSignatureImage:
+          userSigUrl || item.supervisorSignatureUrl || item.supervisorSignatureImage,
         supervisorHasP12: true,
         signerName: signerName,
         fileName: item.pdfFileName,
         pdfFileName: item.pdfFileName,
       } as any,
       item.rows,
-      userSigProfile?.image_digiSigned || item.supervisorSignatureImage || item.signatureImage,
+      userSigUrl || item.supervisorSignatureUrl || item.supervisorSignatureImage || item.signatureImage,
       hasP12Cert,
       {
         ...p12Options,
         ...empP12Opts,
         signerRole: "supervisor",
+        signatureR2Key: userSigProfile?.signatureR2Key || undefined,
+        uploadToR2: true,
+        targetFolder: "dtr-pdfs",
+        outputFilename: item.pdfFileName,
       }
     );
 
-    let binary = "";
-    const len = bytes.byteLength;
-    for (let i = 0; i < len; i++) {
-      binary += String.fromCharCode(bytes[i]);
+    let finalKey = signedRes.signedR2Key;
+    const finalUrl = signedRes.signedPdfUrl;
+    let finalSizeBytes = signedRes.sizeBytes ?? signedRes.bytes.byteLength;
+
+    if (!finalKey) {
+      const put = await uploadBlobToR2(signedRes.bytes, {
+        folder: "dtr-pdfs",
+        filename: item.pdfFileName || `${item.id}.pdf`,
+        contentType: "application/pdf",
+        entityId: item.id,
+      });
+      finalKey = put.key;
+      finalSizeBytes = put.sizeBytes;
     }
-    const pdfDataUrl = `data:application/pdf;base64,${btoa(binary)}`;
-    return { pdfDataUrl, resolvedSignerName: resolvedSignerName || signerName };
+
+    return {
+      pdfR2Key: finalKey,
+      pdfUrl: finalUrl,
+      pdfFileSize: `${Math.max(1, Math.round(finalSizeBytes / 1024))} KB`,
+      resolvedSignerName: signedRes.resolvedSignerName || signerName,
+    };
   };
 
   // Single Record Signing with user's credentials
@@ -1114,7 +1214,7 @@ export function DtrStorageView({
             signerName,
           };
 
-      const { pdfDataUrl, resolvedSignerName } = await signSingleItem(
+      const signOut = await signSingleItem(
         item,
         supervisorName,
         supervisorTitle,
@@ -1122,27 +1222,41 @@ export function DtrStorageView({
         p12Options
       );
 
+      const supSigR2Key = userSigProfile?.signatureR2Key ?? item.supervisorSignatureR2Key ?? null;
+      const supSigUrl = userSigProfile?.signatureUrl ?? item.supervisorSignatureUrl ?? null;
+
       const updatedFields: Partial<DtrStorageItem> = {
         status: "Verified",
         supervisorName,
         supervisorTitle,
-        signerName: resolvedSignerName || signerName,
-        supervisorSignatureImage: userSigProfile?.image_digiSigned || item.supervisorSignatureImage,
+        signerName: signOut.resolvedSignerName || signerName,
         supervisorHasP12: true,
         hasP12: true,
-        signatureImage: userSigProfile?.image_digiSigned || item.signatureImage,
-        pdfDataUrl,
+        pdfR2Key: signOut.pdfR2Key,
+        pdfUrl: signOut.pdfUrl ?? null,
+        pdfFileSize: signOut.pdfFileSize || item.pdfFileSize,
+        storageProvider: "r2",
+        supervisorSignatureR2Key: supSigR2Key,
+        supervisorSignatureUrl: supSigUrl,
+        signatureR2Key: supSigR2Key ?? item.signatureR2Key ?? null,
+        signatureUrl: supSigUrl ?? item.signatureUrl ?? null,
+        ...(!supSigR2Key && (userSigProfile?.image_digiSigned || item.supervisorSignatureImage)
+          ? {
+              supervisorSignatureImage: userSigProfile?.image_digiSigned || item.supervisorSignatureImage,
+              signatureImage: userSigProfile?.image_digiSigned || item.signatureImage,
+            }
+          : {}),
       };
 
-      // Optimistic update in state immediately!
+      // Optimistic update in state immediately
       setRecords((prev) =>
-        prev.map((r) => (r.id === item.id ? { ...r, ...updatedFields } : r))
+        prev.map((r) => (r.id === item.id ? { ...r, ...updatedFields, pdfDataUrl: undefined } : r))
       );
 
-      updateDtrRecord(item.id, updatedFields);
+      await updateDtrRecordAsync(item.id, updatedFields);
 
       const docLabel = item.docType === "AR" ? "Accomplishment Report" : "DTR";
-      showNotification(`✓ ${docLabel} for ${item.employeeName} digitally verified & signed by ${resolvedSignerName || signerName}!`);
+      showNotification(`✓ ${docLabel} for ${item.employeeName} digitally verified & signed by ${signOut.resolvedSignerName || signerName}!`);
     } catch (err: any) {
       console.error("Single document signing failed:", err);
       showNotification(`Failed to digitally sign document: ${err.message || "Error"}`);
@@ -1182,6 +1296,7 @@ export function DtrStorageView({
 
     let successCount = 0;
     let failCount = 0;
+    let lastErrorMsg = "";
 
     for (let i = 0; i < recordsToSign.length; i++) {
       const item = recordsToSign[i];
@@ -1213,7 +1328,7 @@ export function DtrStorageView({
           };
 
       try {
-        const { pdfDataUrl, resolvedSignerName } = await signSingleItem(
+        const signOut = await signSingleItem(
           item,
           supervisorName,
           supervisorTitle,
@@ -1221,28 +1336,43 @@ export function DtrStorageView({
           p12Options
         );
 
+        const supSigR2Key = userSigProfile?.signatureR2Key ?? item.supervisorSignatureR2Key ?? null;
+        const supSigUrl = userSigProfile?.signatureUrl ?? item.supervisorSignatureUrl ?? null;
+
         const updatedFields: Partial<DtrStorageItem> = {
           status: "Verified",
           supervisorName,
           supervisorTitle,
-          signerName: resolvedSignerName || signerName,
-          supervisorSignatureImage: userSigProfile?.image_digiSigned || item.supervisorSignatureImage,
+          signerName: signOut.resolvedSignerName || signerName,
           supervisorHasP12: true,
           hasP12: true,
-          signatureImage: userSigProfile?.image_digiSigned || item.signatureImage,
-          pdfDataUrl,
+          pdfR2Key: signOut.pdfR2Key,
+          pdfUrl: signOut.pdfUrl ?? null,
+          pdfFileSize: signOut.pdfFileSize || item.pdfFileSize,
+          storageProvider: "r2",
+          supervisorSignatureR2Key: supSigR2Key,
+          supervisorSignatureUrl: supSigUrl,
+          signatureR2Key: supSigR2Key ?? item.signatureR2Key ?? null,
+          signatureUrl: supSigUrl ?? item.signatureUrl ?? null,
+          ...(!supSigR2Key && (userSigProfile?.image_digiSigned || item.supervisorSignatureImage)
+            ? {
+                supervisorSignatureImage: userSigProfile?.image_digiSigned || item.supervisorSignatureImage,
+                signatureImage: userSigProfile?.image_digiSigned || item.signatureImage,
+              }
+            : {}),
         };
 
         // Instant optimistic update per item as it finishes signing
         setRecords((prev) =>
-          prev.map((r) => (r.id === item.id ? { ...r, ...updatedFields } : r))
+          prev.map((r) => (r.id === item.id ? { ...r, ...updatedFields, pdfDataUrl: undefined } : r))
         );
 
-        updateDtrRecord(item.id, updatedFields);
+        await updateDtrRecordAsync(item.id, updatedFields);
 
         successCount++;
       } catch (err: any) {
         console.error(`Failed to bulk sign document for ${item.employeeName}:`, err);
+        lastErrorMsg = err?.message || "Error";
         failCount++;
       }
     }
@@ -1254,7 +1384,9 @@ export function DtrStorageView({
     if (failCount === 0) {
       showNotification(`✓ ${successCount} document(s) successfully signed.`);
     } else {
-      showNotification(`${successCount} document(s) successfully signed. ${failCount} failed to sign.`);
+      showNotification(
+        `${successCount} document(s) successfully signed. ${failCount} failed${lastErrorMsg ? ` (${lastErrorMsg})` : ""}.`
+      );
     }
   };
 

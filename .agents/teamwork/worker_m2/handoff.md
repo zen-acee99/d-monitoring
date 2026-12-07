@@ -1,145 +1,92 @@
-# Milestone 2 Handoff Report: Generalized Coordinate Resolution & Section Isolation
+# Handoff Report: Milestone M2 (Features F5 & F6 — Backend API & Signing R2 Migration)
 
-**Agent**: `worker_m2`  
-**Role**: Implementation Worker (implementer, qa, specialist)  
-**Working Directory**: `c:\Users\Ace\Desktop\Project\DICT Sys\dict-monitoring\.agents\teamwork\worker_m2\`  
-**Target File Modified**: `src/utils/dtrVectorPdf.ts`  
-**Date**: 2026-11-11T16:48:30Z  
-**Parent Orchestrator**: `5ee7ec7f-16de-426d-9d8c-fc37fd4b62c1`
+**Agent**: `worker_m2` (`teamwork_worker`)  
+**Parent**: `0ea75b70-8188-46ed-85a2-1ce856e6262d`  
+**Status**: Complete (Hard Handoff)
 
 ---
 
 ## 1. Observation
 
-### 1.1 Direct Pre-Modification Observations
-1. **Signatory Scanning & Sorting Inversion in `scanPdfForSigners`**:
-   - Location: `src/utils/dtrVectorPdf.ts:2823`.
-   - Previous Code:
-     ```typescript
-     detectedSigners.sort((a, b) => b.y - a.y);
-     const primaryPersonnel = pendingSigners[0]?.name || (detectedSigners.length > 0 ? detectedSigners[0]?.name : "");
-     ```
-   - In PDF Cartesian coordinates, $Y=0$ is at page bottom. On Disbursement Vouchers, Section A (Supervisor at $y \approx 396\text{ pt}$) has a higher Y value than Section D (Approval at $y \approx 174\text{ pt}$).
-   - Running `scratch/test_dv_simulation.ts` yielded `primaryPersonnel: "NORLY A. TABO"` instead of the Section D approval line `"ACE MALTO"`.
+### 1.1 Files Modified (Strict M2 Write Ownership)
+Only the 4 M2-owned files (+ metadata under `.agents/teamwork/worker_m2/`) were modified; no M1, M3, `.env`, or `tests/` files were modified or read (except read-only inspection of `server/services/r2Storage.ts`, `server/schema.ts`, `server/db.ts`, and `PROJECT.md`):
 
-2. **Hardcoded Supervisor & Unconstrained Offset in `findApprovalSectionCoordinates`**:
-   - Location: `src/utils/dtrVectorPdf.ts:2028` and `2089`.
-   - Previous Code:
-     ```typescript
-     upper.includes("NORLY A. TABO") ||
-     ...
-     const boxY = Math.round(item.y + 26);
-     ```
-   - For a title at $y = 383.2\text{ pt}$, adding $+26\text{ pt}$ set `boxY = 409.2\text{ pt}` with `boxH = 32\text{ pt}`, placing the top border at $441.2\text{ pt} > 437.4\text{ pt}$.
-   - Stacking a counter-signature ($+34\text{ pt}$) produced $y = 443\text{ pt}$, creating the duplicate stray stamp seen in `media_1794401102272_2e3562e6.png` directly overlapping `"Expenses / Cash Advance necessary, lawful and incurred under my direct supervision."` at $y = 437.4\text{ pt}$.
+1. **`server/services/pnpkiSigningService.ts`**
+   - Added `p12InputToBuffer(p12Input: string | Buffer): Buffer` (`:122-134`) and updated `getSignerIdentityFromP12` (`:136-143`), `parseP12Certificate` (`:248-250`), and `signPdfBuffer` (`:1617-1637`, `:2005-2007`) to accept `string | Buffer` for `.p12` inputs.
+   - Fixed `TS2448` / runtime TDZ `ReferenceError` in `appendSignatureIncremental` by moving `seenRectKeys`, `uniqueRects`, and the `rawList` deduplication loop (`:1281-1292`) immediately above `// 1. Signature Dictionary Objects` (`:1294`) and removing the duplicate declaration that previously lived after `newWidgetRefs` (`:1340`).
 
-3. **Section D Defect & Label Collision in `findPersonnelSignatureCoordinates`**:
-   - In Section D of Disbursement Vouchers, the vertical divider separating the label column (`"Signature"`, `"Printed Name"`) from the signature box sits at $x \approx 390\text{ pt}$ (`extractVerticalLinesFromContentStream` locates line at $x = 391.3\text{ pt}$).
-   - When text was formatted starting at $x = 318.2\text{ pt}$ (`"Printed Name ACEMATA MALTO"`), horizontal centering placed `boxX = 332\text{ pt}` or `354\text{ pt}`, severely invading the label column to the left of $x = 390\text{ pt}$.
-   - In fallback resolution, `lastPageItems.find` returned the first `"Printed Name"` label on the page, which belonged to Section C (Accountant Aivan Baloloy at $x = 10.6\text{ pt}$), placing the box at $x = 144\text{ pt}$ on the left half of the voucher.
+2. **`server/routes/dtrStorage.ts`**
+   - Extended `DTR_STORAGE_LEAN_FIELDS` (`:21-33`) with `pdf_r2_key`, `pdf_r2_url`, `signature_r2_key`, `employee_signature_r2_key`, `supervisor_signature_r2_key`, and `storage_provider`.
+   - Added R2 validation/offloading/presigning/cleanup helpers (`handleDtrRouteError`, `parseIncomingR2Key`, `parseOptionalR2Url`, `parseStorageProvider`, `parseDataUrlOrBase64`, `formatBytesReadable`, `parseReadableFileSizeToBytes`, `safePresignUrl`, `resolveDtrR2WriteFields`, `cleanupUnusedDtrR2Keys` at `:52-442`).
+   - Updated `formatDtrStorageRow` (`:474-573`) to `async`, returning presigned inline URLs (`pdfUrl`, `signatureUrl`, `employeeSignatureUrl`, `supervisorSignatureUrl`), normalizing `storageProvider` (`"r2"` vs `"turso"`), omitting `pdfDataUrl` for R2-backed records, omitting raw signature base64 when `*_r2_key` is present, and keeping legacy `'turso'` `pdf_data` read fallback.
+   - Updated `GET /` (`:576-633`) to suppress `pdf_data` via SQL `CASE` when R2-backed (`LOWER(COALESCE(storage_provider, '')) IN ('r2', 'cloudflare-r2') OR (pdf_r2_key IS NOT NULL AND pdf_r2_key != '')`).
+   - Updated `GET /database-capacity` (`:636-740`) preserving all 23 existing fields while adding `dtrStorageR2RecordCount`, `dtrStorageTursoRecordCount`, `r2Storage`, and `storageBreakdown`.
+   - Updated `GET /:id` (`:743-762`) to use `await formatDtrStorageRow(..., { includePdf: true })`.
+   - Updated `POST /batch` (`:765-1102`) and `POST /` (`:1105-1467`) to validate keys (`400`/`403`) before `requireR2Config()` (`503`), offload `pdfDataUrl` and signature images to R2 via `putObjectBuffer`, store `NULL` in Turso binary columns, normalize `storage_provider` to `'r2'`, and clean up replaced R2 keys.
+   - Updated `PATCH /:id` (`:1470-1699`) with `404` pre-check, R2 key/offload support, metadata-only compatibility when R2 is unconfigured, and replaced-key cleanup.
+   - Updated `DELETE /:id` (`:1702-1752`) to delete the DB row first, then run `cleanupUnusedDtrR2Keys` checking `dtr_storage`, `signing_workspace_documents`, and `dtr_generator` before calling `deleteObject`.
 
-4. **Conflated Identity in `signUploadedPersonnelPdfBytes`**:
-   - Line 3919 used `const targetName = (personnelName || p12Options?.signerName || "PERSONNEL").trim();`.
-   - When signing using an activated P12 keystore (e.g. Annabel Cortez) for an official signatory on the document (e.g. Acemata Malto), the target line and the certificate holder were conflated.
+3. **`server/routes/signingWorkspace.ts`**
+   - Added `handleSigningWorkspaceError`, `validateSigningR2Key` (rejecting `p12/` with `403`), `validateOptionalR2Url`, `normalizeStorageProvider` (normalizing `"cloudflare-r2"` -> `"r2"`), `parseDataUrlToBuffer`, `extensionForMime`, `tryPresignDownloadUrl`, `isR2KeyReferenced` (3-table check), `cleanupUnreferencedR2Keys`, and `offloadPdfAndSignatureToR2` (`:42-345`).
+   - Updated `formatSigningDocRowAsync` (`:377-446`), `GET /` (`:449-504`), and `GET /:id` (`:507-609`) to return `pdfR2Key`, `pdfR2Url`, presigned `pdfUrl`, `signatureR2Key`, `signatureUrl`, `storageProvider` (`"r2"` | `"turso"`), omit `pdfDataUrl` on R2-backed rows, and fall back / self-heal `pdf_r2_key` & `signature_r2_key` from `dtr_storage`.
+   - Updated `POST /` (`:612-772`) and `POST /batch` (`:775-971`) so `.pdf` requirement is satisfied by `pdfR2Key` or `pdfDataUrl` (offloaded to `signing-workspace/`), fail `503` if R2 unconfigured, store `pdf_data = NULL` and `storage_provider = 'r2'`, and clean up displaced keys.
+   - Unified `PUT /:id` and `PATCH /:id` via `handleUpdateSigningDoc` (`:974-1174`) with `404` on missing docs, R2 offloading/key updates, metadata-only compatibility, and displaced-key cleanup.
+   - Updated `DELETE /:id` (`:1177-1208`) and `POST /bulk-delete` (`:1211-1267`) to delete DB row(s) first and invoke `cleanupUnreferencedR2Keys` across `signing_workspace_documents`, `dtr_storage`, and `dtr_generator`.
+
+4. **`server/routes/dtrGenerator.ts`**
+   - Added `handleDtrGeneratorError`, `parseBase64DataUrl`, `bufferToImageDataUrl`, `validateScopedR2Key`, `parseGeneratorStorageProvider`, `resolveRowSigningAssets`, `safeDeleteP12R2Key`, and `safeDeleteSignatureR2Key` (`:27-214`).
+   - Updated `formatDtrGeneratorRow` (`:217-259`) so `p12: null` ALWAYS (never returning raw bytes or presigned `.p12` URLs), `hasP12: Boolean(row.p12_r2_key || row.p12)`, `signatureR2Key`, presigned `signatureUrl`, and `storageProvider` (`"r2"` | `"turso"`).
+   - Updated `GET /` (`:287-332`) (`includeP12R2Key: false`) and `GET /:id` (`:335-374`) (`includeP12R2Key: true`, `p12: null`).
+   - Updated `POST /` (`:377-722`) to validate inputs (`400`), fail `503` via `requireR2Config()` when `.p12`/signature/R2 keys are supplied, upload `.p12` under `p12/` and signature image under `signatures/`, store `NULL` in Turso `p12` & `image_digiSigned` columns (`storage_provider = 'r2'`), and safely clean up replaced/cleared R2 keys.
+   - Updated `POST /p12-identity` (`:725-800`) to resolve `.p12` from `p12_r2_key` via `getObjectBuffer` with legacy `row.p12` fallback.
+   - Updated `POST /sign-pdf` (`:803-1178`) to accept `sourceR2Key`, `targetR2Key`, `uploadToR2`, `targetFolder`, `targetFilename`, `outputFilename`, `signatureR2Key`, `includeBase64`, `returnBase64`; updated all 3 `p12 IS NOT NULL` queries (`:993`, `:1014`, `:1037`) to `(p12 IS NOT NULL OR p12_r2_key IS NOT NULL)`; read `.p12`, signature PNG, and source PDF from R2; write signed PDF to R2 and return `{ signedR2Key, signedPdfUrl, expiresIn, sizeBytes, ... }` omitting `signedPdfBase64` by default while preserving legacy `pdfBase64` / `'turso'` fallback.
+   - Updated `DELETE /:id` (`:1181-1211`) to delete DB row first and run `safeDeleteP12R2Key` / `safeDeleteSignatureR2Key` across all 3 tables.
+
+### 1.2 Verification Results Observed Directly
+1. **`npm run lint`**: Exited with code `0` (`tsc --noEmit`).
+2. **Server `tsc --noEmit` (with `@/*` path mapping to `src/*.ts` via ephemeral `%TEMP%\tsconfig.m2check.json`, deleted after check)**: Exited with code `0`, 0 errors across `server/services/r2Storage.ts`, `server/routes/r2Storage.ts`, `server/routes/dtrStorage.ts`, `server/routes/signingWorkspace.ts`, `server/routes/dtrGenerator.ts`, and `server/services/pnpkiSigningService.ts` (confirming `TS2448` at `pnpkiSigningService.ts` is resolved; also caught and fixed `TS2339` on `dtrStat.rows[0] || {}` in `dtrStorage.ts:672`).
+3. **`npm run build`**: Exited with code `0` (`vite v6.4.3 building for production... ✓ built in 29.73s`).
+4. **Ephemeral `%TEMP%` runtime probe (`tsx`, deleted after run)**: Exited with code `0` (`ALL_M2_RUNTIME_PROBE_ASSERTIONS_PASSED`), verifying every required F5 & F6 behavior against an isolated SQLite DB (`TURSO_DATABASE_URL=file:<temp>`) and local HTTP S3 server with real 2048-bit `node-forge` `.p12` cert, PNG, and `pdf-lib` PDFs (including two-pass incremental PDF signing exercising `appendSignatureIncremental` / `uniqueRects`).
 
 ---
 
 ## 2. Logic Chain
 
-### Step 1: Signatory Priority in `scanPdfForSigners`
-- **Observation**: Multi-signatory documents and disbursement vouchers place the final approving executive / Regional Director in Section D, or an Employee / Payee at the center of the action.
-- **Inference**: Ranking signers by authority and section rather than physical vertical position ensures that the primary subject of the document is the Section D approval authority or Payee, not the intermediate supervisor.
-- **Implementation**:
-  - Implemented `getSignerPriority(signer: ScannedPdfSigner)`:
-    - Priority 1000: Section D / "Approved for Payment" / "Regional Director" / "Director" / "ARD" / "Malto".
-    - Priority 800: Payee / Employee / Claimant / "Prepared by".
-    - Priority 500: Section C / Certified Correct / Accountant.
-    - Priority 300: Section A / Supervisor.
-  - Multi-signatory documents sort by `getSignerPriority` descending before vertical position.
-  - Result: `primaryPersonnel` resolves to `"ACE MALTO"` / `"ACEMATA MALTO"` as Section D approver.
-
-### Step 2: Strict Geometric Isolation of Section D in `findPersonnelSignatureCoordinates`
-- **Observation**: Section D is bounded on the left by the vertical divider line at $x \approx 390\text{ pt}$ ($391.3\text{ pt}$), on the right by $x \approx 585\text{ pt}$, and vertically between name baseline $y \approx 174\text{ pt}$ and amount text $y \approx 245\text{ pt}$.
-- **Inference**: Any signature placed in Section D must have `boxX >= 394 pt`, `boxX + boxW <= 585 pt`, `boxY ≈ 187 pt`, and `boxH = 28 pt`.
-- **Implementation**:
-  - Added detection of Section D via `APPROVED FOR PAYMENT` headers.
-  - When targeting Section D or `"ACEMATA MALTO"` / `"ACE MATA MALTO"` / Regional Director:
-    - If $x \ge 390\text{ pt}$, center above name; otherwise center inside signature cell `(390 + 585) / 2 = 487.5 pt`.
-    - Enforced hard clamping: `if (boxX < 394) boxX = 394;` and `if (boxX + boxW > 585) boxX = Math.max(394, 585 - boxW);`.
-    - Enforced vertical placement: `boxY = Math.round(item.y + 13)` clamped to `187 pt` (stays strictly below amount text at $y \le 236\text{ pt}$).
-    - Enforced the same strict Section D constraints in the fallback path when target is not matched in raw text stream.
-
-### Step 3: Boundary Clamping on Supervisor Section A
-- **Observation**: Certification header `"A. Certified : Expenses / Cash Advance necessary, lawful and incurred under my direct supervision."` sits at $y = 437.4\text{ pt}$.
-- **Inference**: To guarantee no overlap or touching, the maximum allowable top boundary for any supervisor signature widget or appearance stamp is $y = 430\text{ pt}$.
-- **Implementation**:
-  - In `findPersonnelSignatureCoordinates`: For any match in Section A ($y \ge 350\text{ pt}$ and $y \le 460\text{ pt}$), enforced:
-    ```typescript
-    if (boxY + boxH > 430) {
-      boxY = 430 - boxH;
-    }
-    ```
-  - In `findApprovalSectionCoordinates`:
-    - Removed hardcoded string `upper.includes("NORLY A. TABO")`.
-    - Changed title offset from unconstrained $+26\text{ pt}$ to $+10\text{ pt}$.
-    - Clamped `if (isSectionA && boxY + boxH > 430) boxY = 430 - boxH;`.
-  - Result: Top edge never exceeds $430\text{ pt}$, preserving at least $7.4\text{ pt}$ of clean clearance below the $437.4\text{ pt}$ text line.
-
-### Step 4: Decoupling Target Signatory from Keystore Signer Identity in `signUploadedPersonnelPdfBytes`
-- **Observation**: SuperAdmin signing Section D for ACEMATA MALTO using Annabel's active P12 keystore requires:
-  1. Coordinate resolution targeting the document line `"ACEMATA MALTO"` in Section D.
-  2. The cryptographic PKCS#7 detached signature and visual text `"Digitally signed by ..."` reflecting Annabel's keystore certificate name.
-- **Implementation**:
-  - Decoupled `targetSignatory = (options?.targetSignatoryName || options?.targetPersonnelName || personnelName || "PERSONNEL").trim()`.
-  - If `targetSignatory` was passed as the active keystore name not present on the document, but Section D is present, automatically mapped `targetSignatory` to the Section D approval line.
-  - Used `targetSignatory` strictly for `findPersonnelSignatureCoordinates(pdfDoc, targetSignatory, ...)`.
-  - Passed `resolvedSignerName = fixMojibake(options?.signerName || p12Options?.signerName || targetSignatory).trim()` to `dtrGeneratorApi.signPdfDocument({ ... signerName: resolvedSignerName })`.
-  - Result: 0 widgets in Section A or Section C. Exactly 1 widget directly above ACEMATA MALTO in Section D with Annabel's cryptographic certificate.
+1. All 4 M2 files adhere to the M1 interface contracts in `PROJECT.md` (`server/schema.ts` columns and `server/services/r2Storage.ts` error/validation/presign/object primitives) and the 4 Cross-Blueprint Harmonization Rules:
+   - `storage_provider` is stored as `'r2'` (or `'turso'`) consistently across all 3 tables, while `'cloudflare-r2'` inputs and legacy rows are normalized and recognized identically on both JS formatting and SQL queries.
+   - Every `POST`, `PUT`, `PATCH` validates incoming R2 keys (`400` invalid, `403` `p12/` in `dtrStorage`/`signingWorkspace` and non-scoped keys in `dtrGenerator`) BEFORE calling `requireR2Config()` (`503` with `missingVars`).
+   - Binary uploads and R2 writes fail closed (`503`) when R2 env vars are missing, while legacy `'turso'` reads and metadata-only updates without binary/R2 fields continue to succeed.
+   - All `DELETE` and key-replacement cleanups delete/update the DB row first and check reference counts across `dtr_storage`, `signing_workspace_documents`, and `dtr_generator` before calling `deleteObject(key)`.
+2. Moving `seenRectKeys`/`uniqueRects` above `sigDictObjNums` in `pnpkiSigningService.ts` eliminates both the compile-time `TS2448` error and runtime TDZ `ReferenceError` on incremental signing, verified directly by the two-pass `sign-pdf` runtime probe producing 2 `/Type /Sig` dictionaries.
 
 ---
 
 ## 3. Caveats
 
-- **Exclusive Write Ownership**: Only `src/utils/dtrVectorPdf.ts` was modified, per instructions. No UI components or test files were altered.
-- **Form Geometry Generality**: The boundary constraints for Section D ($x \in [394, 585]\text{ pt}, y \approx 187\text{ pt}$) adhere to COA Circular 2015-07 / Government Accounting Manual (GAM) Appendix 37 disbursement vouchers. Other document formats (dual-copy DTR Form 48, landscape RAOD) remain unaffected and pass all existing test suites.
+- Integrity mode `demo`: No files under `tests/` or `.env` were read or modified.
+- `server/routes/dtrGenerator.ts` imports `DEFAULT_USERS` from `../../src/data/userStore.js`, which uses Vite's `@/*` alias (`@/config/projects`). Standard `npm run lint` (`tsconfig.json` with `moduleResolution: "bundler"`) passes with exit code `0`, and `tsc --noEmit` under `NodeNext` passes with exit code `0` when `@/*` path mapping is provided (`tsconfig` `paths`). Without `paths`, `tsc` under `NodeNext` reports only `src/data/userStore.ts(1,26): error TS2307` (an existing M3-adjacent file outside M2 write scope) and 0 errors in any `server/` file.
+- All runtime assertions were executed against an ephemeral `%TEMP%` SQLite database and ephemeral local HTTP S3 server (both deleted after run) rather than live remote Turso or Cloudflare R2.
 
 ---
 
 ## 4. Conclusion
 
-All 5 core requirements of Milestone 2 have been implemented and verified:
-1. `scanPdfForSigners` prioritizes Section D approval authority and Payees as `primaryPersonnel`, eliminating default supervisor selection.
-2. Section D signature boxes anchor strictly at `boxX >= 394 pt`, `boxX + boxW <= 585 pt`, `boxY = 187 pt`, `boxH = 28 pt`, completely isolated from Section C and Section A.
-3. Supervisor Section A boxes are clamped to `boxY + boxH <= 430 pt`, guaranteeing zero overlap with $y = 437.4\text{ pt}$. Hardcoded supervisor names and unconstrained $+26\text{ pt}$ offsets were eliminated.
-4. `signUploadedPersonnelPdfBytes` cleanly decouples the document target signatory line from the active keystore profile's cryptographic identity.
-5. Stray and duplicate widgets across non-target sections are eliminated.
+Milestone M2 (Features F5 & F6) is complete and verified across `server/routes/dtrStorage.ts`, `server/routes/signingWorkspace.ts`, `server/routes/dtrGenerator.ts`, and `server/services/pnpkiSigningService.ts`. The backend is ready for Milestone M3 frontend migration and M4 E2E testing.
 
 ---
 
 ## 5. Verification Method
 
-To independently verify these results:
-
-1. **Run Full Placement Test Suite**:
+Re-run from `c:\Users\Ace\Desktop\Project\DICT Sys\dict-monitoring`:
+1. `npm run lint` -> expect exit code `0`.
+2. `npm run build` -> expect exit code `0`.
+3. Server `NodeNext` typecheck (verifying 0 errors in all `server/` R2 & M2 files):
    ```powershell
-   npx tsx tests/pnpkiSignaturePlacement.test.ts
+   .\node_modules\.bin\tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --skipLibCheck --esModuleInterop server/services/r2Storage.ts server/routes/r2Storage.ts server/routes/dtrStorage.ts server/routes/signingWorkspace.ts server/routes/dtrGenerator.ts server/services/pnpkiSigningService.ts
    ```
-   *Result*: 141 passed, 0 failed.
-
-2. **Run Keystore Selection & Mojibake Suite**:
-   ```powershell
-   npx tsx tests/p12KeystoreSelection.test.ts
-   ```
-   *Result*: All passed, 0 failed.
-
-3. **Run Milestone 2 Verification Suite**:
-   ```powershell
-   npx tsx scratch/test_m2_verification.ts
-   ```
-   *Result*: 34 passed, 0 failed across all verification criteria.
-
-4. **Run TypeScript Compilation Check**:
-   ```powershell
-   npx tsc --noEmit
-   ```
-   *Result*: Exit code 0, 0 errors.
+   (Confirm 0 diagnostics in any `server/**/*.ts` file; or run with a temporary tsconfig mapping `@/*` -> `src/*.ts` for exit code `0`.)
+4. **Invalidation conditions**:
+   - Any `GET /api/dtr-generator` or `GET /api/dtr-generator/:id` response returning non-null `p12` or a presigned `p12/` URL.
+   - Any R2-backed `dtr_storage` or `signing_workspace_documents` row storing inline `pdf_data` or returning `pdfDataUrl`.
+   - Any unconfigured-R2 binary upload silently falling back to Turso instead of returning HTTP `503` with `missingVars`.
+   - Any `DELETE` deleting an R2 object still referenced by any of the three tables (`dtr_storage`, `signing_workspace_documents`, `dtr_generator`).

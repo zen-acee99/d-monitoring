@@ -725,8 +725,12 @@ export interface DtrGeneratorSignatureRecord {
   p12_password?: string | null;
   hasP12Password?: boolean;
   hasP12?: boolean;
+  p12R2Key?: string | null;
   image_digiSigned?: string | null;
   hasImageDigiSigned?: boolean;
+  signatureR2Key?: string | null;
+  signatureUrl?: string | null;
+  storageProvider?: "r2" | "turso";
   created_at?: string;
   updated_at?: string;
 }
@@ -767,22 +771,36 @@ export const dtrGeneratorApi = {
     id?: string;
     user_Id?: string;
     Name: string;
+    email?: string;
     p12?: string | null;
     p12_filename?: string | null;
     p12_filesize?: number;
     p12_password?: string | null;
+    p12R2Key?: string | null;
     image_digiSigned?: string | null;
+    signatureR2Key?: string | null;
+    storageProvider?: "r2" | "cloudflare-r2" | "turso";
     clear_p12?: boolean;
+    clear_signature?: boolean;
+    clear_image?: boolean;
   }): Promise<{ success: boolean; record?: DtrGeneratorSignatureRecord; error?: string }> {
     try {
+      const sanitized = { ...data };
+      if (sanitized.p12R2Key) {
+        delete sanitized.p12;
+      }
+      if (sanitized.signatureR2Key || sanitized.clear_signature || sanitized.clear_image) {
+        delete sanitized.image_digiSigned;
+      }
+
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (data.user_Id) {
-        headers["x-user-id"] = data.user_Id;
+      if (sanitized.user_Id) {
+        headers["x-user-id"] = sanitized.user_Id;
       }
       const res = await apiFetch(`${API_BASE}/dtr-generator`, {
         method: "POST",
         headers,
-        body: JSON.stringify(data),
+        body: JSON.stringify(sanitized),
       });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error || `HTTP error ${res.status}`);
@@ -834,7 +852,16 @@ export const dtrGeneratorApi = {
 
   // Request server-side cryptographic PDF signing using PNPKI .p12 private key
   async signPdfDocument(payload: {
-    pdfBase64: string;
+    pdfBase64?: string;
+    sourceR2Key?: string;
+    targetR2Key?: string;
+    uploadToR2?: boolean;
+    targetFolder?: "dtr-pdfs" | "signing-workspace";
+    targetFilename?: string;
+    outputFilename?: string;
+    includeBase64?: boolean;
+    returnBase64?: boolean;
+    targetSignatory?: string;
     profileId?: string;
     user_Id?: string;
     p12?: string;
@@ -847,6 +874,7 @@ export const dtrGeneratorApi = {
     fieldName?: string;
     pageIndex?: number;
     signatureImage?: string;
+    signatureR2Key?: string;
     signerName?: string;
     isCounterSign?: boolean;
     counterSignPosition?: string;
@@ -854,16 +882,29 @@ export const dtrGeneratorApi = {
   }): Promise<{
     success: boolean;
     signedPdfBase64?: string;
+    signedR2Key?: string;
+    signedPdfUrl?: string;
+    expiresIn?: number;
+    sizeBytes?: number;
+    targetSignatory?: string;
     signerName?: string;
     certificateInfo?: any;
     signerIdentity?: any;
     error?: string;
   }> {
     try {
+      const sanitized = { ...payload };
+      if (sanitized.sourceR2Key) {
+        delete sanitized.pdfBase64;
+      }
+      if (sanitized.signatureR2Key) {
+        delete sanitized.signatureImage;
+      }
+
       const res = await apiFetch(`${API_BASE}/dtr-generator/sign-pdf`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(sanitized),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -1139,8 +1180,112 @@ export interface DatabaseCapacity {
   dtrStorageRecordCount: number;
   dtrStoragePdfBytes: number;
   dtrStoragePdfMb: number;
+  dtrStorageR2RecordCount?: number;
+  dtrStorageTursoRecordCount?: number;
+  r2Storage?: {
+    configured: boolean;
+    provider: string;
+    bucket: string | null;
+    r2RecordCount: number;
+    tursoRecordCount: number;
+    pdfObjectCount: number;
+    signatureObjectCount: number;
+    estimatedBytes: number;
+    estimatedMb: number;
+  };
+  storageBreakdown?: {
+    turso: {
+      allocatedBytes: number;
+      allocatedMb: number;
+      recordCount: number;
+      inlinePdfBytes: number;
+      inlinePdfMb: number;
+    };
+    r2: {
+      configured: boolean;
+      bucket: string | null;
+      recordCount: number;
+      pdfObjectCount: number;
+      signatureObjectCount: number;
+      estimatedBytes: number;
+      estimatedMb: number;
+    };
+  };
   timestamp: string;
   error?: string;
+}
+
+export interface DtrStorageRecord {
+  id: string;
+  userId?: string;
+  employeeName: string;
+  employeeId?: string;
+  position?: string;
+  employmentStatus?: string;
+  module: string;
+  province?: string;
+  sectionDivision?: string;
+  periodText?: string;
+  month?: number;
+  year?: number;
+  scope?: string;
+  regularHours?: string;
+  saturdayHours?: string;
+  supervisorName?: string;
+  supervisorTitle?: string;
+  totalDaysRendered?: number;
+  totalHoursRendered?: number;
+  undertimeHours?: number;
+  undertimeMinutes?: number;
+  lateMinutes?: number;
+  lateHours?: number;
+  status: string;
+  submittedDate?: string;
+  pdfFileName: string;
+  pdfFileSize: string;
+  pdfDataUrl?: string;
+  pdf_data?: string;
+  pdfR2Key?: string | null;
+  pdfR2Url?: string | null;
+  pdfUrl?: string | null;
+  signatureImage?: string;
+  signatureR2Key?: string | null;
+  signatureUrl?: string | null;
+  hasP12?: boolean;
+  signerName?: string;
+  employeeSignatureImage?: string;
+  employeeSignatureR2Key?: string | null;
+  employeeSignatureUrl?: string | null;
+  employeeHasP12?: boolean;
+  employeeSignerName?: string;
+  supervisorSignatureImage?: string;
+  supervisorSignatureR2Key?: string | null;
+  supervisorSignatureUrl?: string | null;
+  supervisorHasP12?: boolean;
+  storageProvider?: "r2" | "turso";
+  rows?: any[];
+  docType?: "DTR" | "AR";
+  remarks?: string;
+  createdAt?: number;
+  [key: string]: any;
+}
+
+function sanitizeDtrWritePayload(record: Record<string, any>): Record<string, any> {
+  const sanitized: Record<string, any> = { ...record };
+  if (sanitized.pdfR2Key) {
+    delete sanitized.pdfDataUrl;
+    delete sanitized.pdf_data;
+  }
+  if (sanitized.signatureR2Key) {
+    delete sanitized.signatureImage;
+  }
+  if (sanitized.employeeSignatureR2Key) {
+    delete sanitized.employeeSignatureImage;
+  }
+  if (sanitized.supervisorSignatureR2Key) {
+    delete sanitized.supervisorSignatureImage;
+  }
+  return sanitized;
 }
 
 // DTR Storage & Audit Trailing API (connected to Turso dtr_storage table)
@@ -1171,7 +1316,8 @@ export const dtrStorageApi = {
     user_id?: string;
     status?: string;
     search?: string;
-  }): Promise<any[]> {
+    include_pdf?: boolean;
+  }): Promise<DtrStorageRecord[]> {
     try {
       const params = new URLSearchParams();
       if (filters?.module) params.set("module", filters.module);
@@ -1179,6 +1325,7 @@ export const dtrStorageApi = {
       if (filters?.user_id) params.set("user_id", filters.user_id);
       if (filters?.status && filters.status !== "All") params.set("status", filters.status);
       if (filters?.search) params.set("search", filters.search);
+      if (filters?.include_pdf) params.set("include_pdf", "true");
       params.set("_t", Date.now().toString());
 
       const query = `?${params.toString()}`;
@@ -1198,8 +1345,8 @@ export const dtrStorageApi = {
     }
   },
 
-  // Get single record with full binary payload
-  async getRecord(id: string): Promise<any | null> {
+  // Get single record with full binary payload or presigned R2 URLs
+  async getRecord(id: string): Promise<DtrStorageRecord | null> {
     try {
       const res = await apiFetch(`${API_BASE}/dtr-storage/${encodeURIComponent(id)}`);
       if (!res.ok) return null;
@@ -1223,8 +1370,9 @@ export const dtrStorageApi = {
     error?: string;
   }> {
     try {
+      const sanitizedRecords = records.map(sanitizeDtrWritePayload);
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      const firstUserId = records[0]?.userId;
+      const firstUserId = sanitizedRecords[0]?.userId;
       if (firstUserId) {
         headers["x-user-id"] = String(firstUserId);
       }
@@ -1232,7 +1380,7 @@ export const dtrStorageApi = {
         method: "POST",
         headers,
         body: JSON.stringify({
-          records,
+          records: sanitizedRecords,
           isLastChunk: options?.isLastChunk ?? true,
         }),
       });
@@ -1246,18 +1394,18 @@ export const dtrStorageApi = {
   },
 
   // Save/Move DTR record to database with user_id audit trailing
-  async saveRecord(payload: Record<string, any>): Promise<{ success: boolean; record?: any; error?: string }> {
+  async saveRecord(payload: Record<string, any>): Promise<{ success: boolean; record?: DtrStorageRecord; error?: string }> {
     try {
-      const user = payload.userId ? { id: payload.userId } : undefined;
+      const sanitized = sanitizeDtrWritePayload(payload);
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (payload.userId) {
-        headers["x-user-id"] = String(payload.userId);
+      if (sanitized.userId) {
+        headers["x-user-id"] = String(sanitized.userId);
       }
 
       const res = await apiFetch(`${API_BASE}/dtr-storage`, {
         method: "POST",
         headers,
-        body: JSON.stringify(payload),
+        body: JSON.stringify(sanitized),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP error ${res.status}`);
@@ -1268,8 +1416,28 @@ export const dtrStorageApi = {
     }
   },
 
+  // Patch partial DTR record fields in database
+  async patchRecord(
+    id: string,
+    updates: Partial<DtrStorageRecord> & Record<string, any>
+  ): Promise<{ success: boolean; record?: DtrStorageRecord; error?: string }> {
+    try {
+      const sanitized = sanitizeDtrWritePayload(updates);
+      const res = await apiFetch(`${API_BASE}/dtr-storage/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sanitized),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP error ${res.status}`);
+      return data;
+    } catch (err: any) {
+      return { success: false, error: err.message || "Failed to patch record" };
+    }
+  },
+
   // Update status or remarks in database
-  async updateStatus(id: string, status: string, remarks?: string): Promise<{ success: boolean; record?: any; error?: string }> {
+  async updateStatus(id: string, status: string, remarks?: string): Promise<{ success: boolean; record?: DtrStorageRecord; error?: string }> {
     try {
       const res = await apiFetch(`${API_BASE}/dtr-storage/${encodeURIComponent(id)}`, {
         method: "PATCH",
@@ -1299,6 +1467,47 @@ export const dtrStorageApi = {
   },
 };
 
+export interface SigningWorkspaceDocument {
+  id: string;
+  userId?: string;
+  title?: string;
+  fileName: string;
+  fileSize?: string;
+  docType?: string;
+  module?: string;
+  province?: string;
+  targetPersonnel?: string;
+  status?: string;
+  pdfDataUrl?: string;
+  pdf_data?: string;
+  pdfR2Key?: string | null;
+  pdfR2Url?: string | null;
+  pdfUrl?: string | null;
+  signatureImage?: string | null;
+  signatureR2Key?: string | null;
+  signatureUrl?: string | null;
+  storageProvider?: "r2" | "turso";
+  signerName?: string;
+  signatories?: any[];
+  hasP12?: boolean;
+  notes?: string;
+  uploadedAt?: string;
+  updatedAt?: string;
+  [key: string]: any;
+}
+
+function sanitizeSigningWorkspacePayload(doc: Record<string, any>): Record<string, any> {
+  const sanitized: Record<string, any> = { ...doc };
+  if (sanitized.pdfR2Key) {
+    delete sanitized.pdfDataUrl;
+    delete sanitized.pdf_data;
+  }
+  if (sanitized.signatureR2Key) {
+    delete sanitized.signatureImage;
+  }
+  return sanitized;
+}
+
 // Signing Workspace Dedicated Table & API (connected to Turso signing_workspace_documents table)
 export const signingWorkspaceApi = {
   // 1. Get documents list with optional query filters (lean by default, omitting huge pdfDataUrl)
@@ -1307,7 +1516,7 @@ export const signingWorkspaceApi = {
     target_personnel?: string;
     search?: string;
     include_pdf?: boolean;
-  }): Promise<any[]> {
+  }): Promise<SigningWorkspaceDocument[]> {
     try {
       const params = new URLSearchParams();
       if (filters?.status && filters.status !== "All" && filters.status !== "all") params.set("status", filters.status);
@@ -1329,8 +1538,8 @@ export const signingWorkspaceApi = {
     }
   },
 
-  // 2. Get single document with full binary PDF payload
-  async getDocument(id: string): Promise<any | null> {
+  // 2. Get single document with full binary PDF payload or presigned R2 URLs
+  async getDocument(id: string): Promise<SigningWorkspaceDocument | null> {
     try {
       const res = await apiFetch(`${API_BASE}/signing-workspace/${encodeURIComponent(id)}?_t=${Date.now()}`);
       if (!res.ok) return null;
@@ -1342,12 +1551,15 @@ export const signingWorkspaceApi = {
   },
 
   // 3. Create or upsert single document
-  async saveDocument(doc: Record<string, any>): Promise<{ success: boolean; document?: any; error?: string }> {
+  async saveDocument(
+    doc: Record<string, any>
+  ): Promise<{ success: boolean; document?: SigningWorkspaceDocument; error?: string }> {
     try {
+      const sanitized = sanitizeSigningWorkspacePayload(doc);
       const res = await apiFetch(`${API_BASE}/signing-workspace`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(doc),
+        body: JSON.stringify(sanitized),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP error ${res.status}`);
@@ -1362,14 +1574,15 @@ export const signingWorkspaceApi = {
   async saveBatch(documents: Record<string, any>[]): Promise<{
     success: boolean;
     count?: number;
-    saved?: any[];
+    saved?: SigningWorkspaceDocument[];
     error?: string;
   }> {
     try {
+      const sanitizedDocs = documents.map(sanitizeSigningWorkspacePayload);
       const res = await apiFetch(`${API_BASE}/signing-workspace/batch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ documents }),
+        body: JSON.stringify({ documents: sanitizedDocs }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP error ${res.status}`);
@@ -1380,19 +1593,43 @@ export const signingWorkspaceApi = {
     }
   },
 
-  // 5. Update document fields (status, signers, notes, pdfDataUrl)
-  async updateDocument(id: string, updates: Record<string, any>): Promise<{ success: boolean; id?: string; error?: string }> {
+  // 5. Update document fields (status, signers, notes, pdfR2Key, pdfDataUrl)
+  async updateDocument(
+    id: string,
+    updates: Record<string, any>
+  ): Promise<{ success: boolean; id?: string; document?: SigningWorkspaceDocument; error?: string }> {
     try {
+      const sanitized = sanitizeSigningWorkspacePayload(updates);
       const res = await apiFetch(`${API_BASE}/signing-workspace/${encodeURIComponent(id)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updates),
+        body: JSON.stringify(sanitized),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP error ${res.status}`);
       return data;
     } catch (err: any) {
       return { success: false, error: err.message || "Failed to update document" };
+    }
+  },
+
+  // 5b. Patch document fields
+  async patchDocument(
+    id: string,
+    updates: Partial<SigningWorkspaceDocument> & Record<string, any>
+  ): Promise<{ success: boolean; id?: string; document?: SigningWorkspaceDocument; error?: string }> {
+    try {
+      const sanitized = sanitizeSigningWorkspacePayload(updates);
+      const res = await apiFetch(`${API_BASE}/signing-workspace/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sanitized),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP error ${res.status}`);
+      return data;
+    } catch (err: any) {
+      return { success: false, error: err.message || "Failed to patch document" };
     }
   },
 

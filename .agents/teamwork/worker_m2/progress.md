@@ -1,20 +1,16 @@
 # Progress Tracker — worker_m2
 
-Last visited: 2026-11-11T16:48:30Z
+Last visited: 2026-11-26T06:12:30Z
 Status: Complete
 
 ## Tasks
-- [x] Initial setup and dispatch ingestion
-- [x] Read ORIGINAL_REQUEST.md and survey handoffs
-- [x] Inspect `src/utils/dtrVectorPdf.ts` and existing tests
-- [x] Analyze Section A, C, D coordinates and layout in DV and other documents
-- [x] Implement required changes in `src/utils/dtrVectorPdf.ts`:
-  - [x] 1. Signatory scanning & primary priority in `scanPdfForSigners`
-  - [x] 2. Section D isolation in `findPersonnelSignatureCoordinates`
-  - [x] 3. Supervisor Section A boundary clamping & removal of hardcoded supervisor names
-  - [x] 4. Target signatory decoupling in `signUploadedPersonnelPdfBytes`
-  - [x] 5. Eliminate stray & duplicate widgets
-- [x] Run test suite (`npx tsx tests/pnpkiSignaturePlacement.test.ts`, `tests/p12KeystoreSelection.test.ts`, etc.) and verify no regressions
-- [x] Run Milestone 2 comprehensive verification (`npx tsx scratch/test_m2_verification.ts` — 34/34 passed)
-- [x] TypeScript typecheck passed cleanly (`npx tsc --noEmit` — 0 errors)
-- [x] Write handoff.md and send completion message to parent
+- [x] Read ORIGINAL_REQUEST.md, PROJECT.md, and all three M2 Explorer blueprints (`explorer_m2_1`, `explorer_m2_2`, `explorer_m2_3`)
+- [x] Inspect current M2-owned files and `server/services/r2Storage.ts`
+- [x] Implement `server/services/pnpkiSigningService.ts` (fix `TS2448` `uniqueRects` TDZ bug, accept `string | Buffer` for `.p12` helpers)
+- [x] Implement `server/routes/dtrStorage.ts` (F5 part 1 + harmonization rules)
+- [x] Implement `server/routes/signingWorkspace.ts` (F5 part 2 + harmonization rules)
+- [x] Implement `server/routes/dtrGenerator.ts` (F6 routes + harmonization rules)
+- [x] Run `npm run lint` (exit code 0) and server `tsc --noEmit` (exit code 0 across all 6 server files)
+- [x] Run final `npm run build` (exit code 0)
+- [x] Run ephemeral `%TEMP%` runtime probe (`ALL_M2_RUNTIME_PROBE_ASSERTIONS_PASSED`, exit code 0) and delete temp files
+- [x] Write `handoff.md`, update `BRIEFING.md` & `progress.md`, and send completion message

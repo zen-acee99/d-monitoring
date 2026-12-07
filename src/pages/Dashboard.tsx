@@ -12,6 +12,7 @@ import { PROJECTS } from "@/config/projects";
 import { DashboardProjectsTabs } from "@/components/dashboard/DashboardProjectsTabs";
 import { projectApi, OverviewStats } from "@/services/api";
 import { UniversalReportModal } from "@/components/reports/UniversalReportModal";
+import { resolveStaticAssetUrl } from "@/services/r2Client";
 
 const KPICard = ({ title, value, trend, icon: Icon, imgSrc, color, bgHover, trendUp, href, badge }: any) => (
   <Link to={href || "#"} className={`relative flex items-center justify-between p-4 sm:p-5 rounded-xl border ${color} bg-[#0C101A] overflow-hidden group hover:bg-[#111520] transition-colors cursor-pointer block`}>
@@ -179,7 +180,7 @@ export function Dashboard() {
                 trend={trend} 
                 badge={badge}
                 icon={icon}
-                imgSrc={project.id === "ilcdb" ? "/image.png" : undefined}
+                imgSrc={project.id === "ilcdb" ? resolveStaticAssetUrl("/image.png") : undefined}
                 color={color} 
                 bgHover={bgHover} 
                 trendUp={effectiveStatus === "operational"} 

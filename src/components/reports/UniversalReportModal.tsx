@@ -28,6 +28,7 @@ import {
   FolderKanban,
   MapPin,
 } from "lucide-react";
+import { resolveStaticAssetUrl } from "@/services/r2Client";
 import { PROJECTS, Project } from "@/config/projects";
 import { projectApi, MapSite } from "@/services/api";
 import { exportUniversalReportToExcel, printUniversalReport } from "@/utils/universalReportGenerator";
@@ -583,7 +584,7 @@ export function UniversalReportModal({
               <div className="border-b-2 border-[#0F172A] pb-4 flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3.5">
                   <img
-                    src="/dict-logo.png"
+                    src={resolveStaticAssetUrl("/dict-logo.png")}
                     alt="DICT Logo"
                     className="w-14 h-14 object-contain shrink-0"
                   />
@@ -607,7 +608,7 @@ export function UniversalReportModal({
                     <div className="text-[9px] text-emerald-700 font-semibold mt-0.5 tracking-wider">● CONFIDENTIAL / OFFICIAL</div>
                   </div>
                   <img
-                    src="/bagong-pilipinas-logo.png"
+                    src={resolveStaticAssetUrl("/bagong-pilipinas-logo.png")}
                     alt="Bagong Pilipinas Logo"
                     className="w-13 h-13 object-contain shrink-0"
                   />

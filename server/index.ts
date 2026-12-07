@@ -15,6 +15,7 @@ import { usersRouter } from "./routes/users.js";
 import { omadaRouter } from "./routes/omada.js";
 import { omadaService } from "./services/omadaService.js";
 import { signingWorkspaceRouter } from "./routes/signingWorkspace.js";
+import { r2StorageRouter } from "./routes/r2Storage.js";
 
 dotenv.config();
 
@@ -23,8 +24,29 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001;
 
 app.disable("x-powered-by");
 
+function getR2CspOrigins(): string {
+  const origins = new Set<string>([
+    "https://*.r2.dev",
+    "https://*.r2.cloudflarestorage.com",
+  ]);
+  for (const rawUrl of [process.env.R2_PUBLIC_URL, process.env.R2_ENDPOINT]) {
+    const trimmed = (rawUrl || "").trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.origin !== "null") {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore invalid URL values
+    }
+  }
+  return Array.from(origins).join(" ");
+}
+
 // Security headers middleware
 app.use((_req, res, next) => {
+  const r2CspOrigins = getR2CspOrigins();
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "SAMEORIGIN");
   res.setHeader("X-XSS-Protection", "1; mode=block");
@@ -33,7 +55,7 @@ app.use((_req, res, next) => {
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss: ws:; frame-src 'self' blob: data: https:; object-src 'self' blob: data:; child-src 'self' blob: data:; frame-ancestors 'self';"
+    `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: ${r2CspOrigins} https:; font-src 'self' data: ${r2CspOrigins} https:; connect-src 'self' ${r2CspOrigins} https: wss: ws:; frame-src 'self' blob: data: ${r2CspOrigins} https:; object-src 'self' blob: data: ${r2CspOrigins} https:; child-src 'self' blob: data: ${r2CspOrigins} https:; frame-ancestors 'self';`
   );
   next();
 });
@@ -259,6 +281,7 @@ app.use("/api/dtr/storage", dtrStorageRouter);
 app.use("/api/signing-workspace", signingWorkspaceRouter);
 app.use("/api/modules", modulesRouter);
 app.use("/api/omada", omadaRouter);
+app.use("/api/storage", r2StorageRouter);
 app.use("/api", projectsRouter);
 
 // Root fallback
